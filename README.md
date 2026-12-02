@@ -4,7 +4,7 @@ Logseq First 是一个受 Logseq 启发的独立桌面笔记应用。它以日�
 
 ## 下载与安装
 
-在 [GitHub Releases](https://github.com/wek486/logseq-first/releases/latest) 下载 Windows x64 安装包（`*_x64-setup.exe`），运行后按提示完成安装。首次打开可直接在当天的日志里写一条笔记，再输入 `[[页面名]]` 添加页面链接。
+在 [GitHub Releases](https://github.com/wek486/logseq-first/releases/latest) 下载 Windows x64 安装包（`.msi`），双击后按提示完成安装。首次打开可直接在当天的日志里写一条笔记，再输入 `[[页面名]]` 添加页面链接。
 
 ## 主要功能
 
@@ -33,10 +33,10 @@ npm run tauri:dev
 ```powershell
 npm run build
 cargo test --locked --manifest-path src-tauri/Cargo.toml
-npm run tauri:build -- --bundles nsis
+npm run tauri:build -- --bundles msi
 ```
 
-NSIS 安装包生成在 `src-tauri/target/release/bundle/nsis/`。
+MSI 安装包生成在 `src-tauri/target/release/bundle/msi/`。
 
 ## 数据与备份
 
