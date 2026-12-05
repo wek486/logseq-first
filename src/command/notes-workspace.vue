@@ -15,6 +15,7 @@ import TaskTimingEditor from './task-timing.vue'
 import { countdown, deadlineInput, type TaskTiming } from './task-clock'
 import { formatJournalTitle, localDay } from './journal-date'
 import Layout from './layout.vue'
+import WorkspaceHelp from './workspace-help.vue'
 import WorkspaceDialog from './workspace-dialog.vue'
 import BlockMenu from './block-menu.vue'
 import PageProperties from './page-properties.vue'
@@ -2043,13 +2044,7 @@ onUnmounted(() => {
           {{ pageHeading(outline.page) }}
         </button>
       </nav>
-      <dl v-if="activeTab === '帮助'" class="note-help">
-        <dt>Enter / Shift+Enter</dt><dd>新建同级块 / 块内换行</dd>
-        <dt>Tab / Shift+Tab</dt><dd>缩进 / 反缩进</dd>
-        <dt>Alt+↑ / Alt+↓</dt><dd>移动块</dd>
-        <dt>Ctrl / Cmd + Enter</dt><dd>切换任务状态</dd>
-        <dt>Ctrl / Cmd + ↑ / ↓</dt><dd>折叠 / 展开子块</dd>
-      </dl>
+      <WorkspaceHelp v-if="activeTab === '帮助'" />
     </template>
 
     <div class="notes" :class="{ 'single-note-drop': outlines.length === 1, 'page-index-content': view.kind === 'pages',
@@ -2782,6 +2777,5 @@ textarea::placeholder, input::placeholder { color: #a9cbd1; }
 .preview-fold svg { display: block; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.4; }
 .side-preview img, .side-preview video { display: block; max-width: 100%; }
 .note-outline button { text-align: left; }
-.note-help dd { margin: 0 0 10px; color: #a9cbd1; }
 .error { color: #ffc0b7; }
 </style>
