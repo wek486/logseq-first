@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { appDataDir, sep } from '@tauri-apps/api/path'
-import { getCurrentWindow } from '@tauri-apps/api/window'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import BlockImage from './block-image.vue'
@@ -177,7 +177,9 @@ let pendingOlderTrigger: HTMLElement | undefined
 let journalTimer: ReturnType<typeof setInterval> | undefined
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let saving: Promise<void> | undefined
-let unlistenClose: (() => void) | undefined
+type TrayAction = 'tray-today' | 'tray-tasks' | 'tray-search' | 'tray-exit'
+const pendingTrayAction = ref<TrayAction>()
+let unlistenTrayAction: (() => void) | undefined
 let disposed = false
 
 const activeNav = computed(() => {
@@ -1937,19 +1939,39 @@ onMounted(() => {
     pendingOlderTrigger = entry.isIntersecting ? element : undefined
     if (pendingOlderTrigger) loadOlder()
   }, { root: document.querySelector('.content-scroll'), rootMargin: '0px 0px 400px' })
-  const appWindow = getCurrentWindow()
-  void appWindow.onCloseRequested(async (event) => {
-    event.preventDefault()
-    if (busy.value) return
-    await run(async () => {
-      await finishEdit()
-      await appWindow.destroy()
-    })
+  void getCurrentWebviewWindow().listen<TrayAction>('tray-action', ({ payload }) => {
+    pendingTrayAction.value = payload
   }).then((unlisten) => {
     if (disposed) unlisten()
-    else unlistenClose = unlisten
+    else unlistenTrayAction = unlisten
   }).catch(report)
   void start()
+})
+watch([pendingTrayAction, busy, ready], async ([action, isBusy, isReady]) => {
+  if (!action || isBusy || (!isReady && action !== 'tray-exit')) return
+  pendingTrayAction.value = undefined
+  switch (action) {
+    case 'tray-today':
+      jumpToday()
+      break
+    case 'tray-tasks':
+      navigateFromSidebar('任务')
+      break
+    case 'tray-search':
+      await openSearch()
+      break
+    case 'tray-exit': {
+      const appWindow = getCurrentWebviewWindow()
+      await run(async () => {
+        await finishEdit()
+        await appWindow.destroy()
+      })
+      if (error.value) {
+        await appWindow.unminimize().then(() => appWindow.show()).then(() => appWindow.setFocus()).catch(report)
+      }
+      break
+    }
+  }
 })
 watch(olderTrigger, (element, old) => {
   if (old) observer?.unobserve(old)
@@ -1963,7 +1985,7 @@ onUnmounted(() => {
   systemTheme.removeEventListener('change', syncSystemTheme)
   customStyle?.remove()
   disposed = true
-  unlistenClose?.()
+  unlistenTrayAction?.()
   observer?.disconnect()
   window.removeEventListener('focus', checkDayRollover)
   window.removeEventListener('focus', checkTaskAlerts)

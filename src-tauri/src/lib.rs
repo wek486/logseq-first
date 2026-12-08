@@ -1,6 +1,8 @@
 mod assets;
 mod notes;
 mod sqlite;
+#[cfg(desktop)]
+mod tray;
 
 use tauri::Manager;
 
@@ -18,7 +20,20 @@ pub fn run() {
             std::fs::create_dir_all(&directory)?;
             app.manage(notes::Database::new(directory).map_err(std::io::Error::other)?);
             app.manage(assets::video::VideoImports::default());
+            #[cfg(desktop)]
+            tray::install(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if window.label() == tray::MAIN_WINDOW
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                match window.hide() {
+                    Ok(()) => api.prevent_close(),
+                    Err(error) => eprintln!("Could not hide the main window: {error}"),
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             greet,

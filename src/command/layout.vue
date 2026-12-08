@@ -880,6 +880,46 @@ onUnmounted(() => {
   overflow: auto;
 }
 
+@media (forced-colors: none) {
+  .content-scroll {
+    --scroll-thumb: color-mix(in srgb, var(--text) 43%, var(--content-bg));
+    --scroll-thumb-hover: color-mix(in srgb, var(--text) 62%, var(--content-bg));
+  }
+
+  .content-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .content-scroll::-webkit-scrollbar-track,
+  .content-scroll::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  .content-scroll::-webkit-scrollbar-thumb {
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: var(--scroll-thumb);
+    background-clip: padding-box;
+  }
+
+  .content-scroll::-webkit-scrollbar-thumb:hover,
+  .content-scroll::-webkit-scrollbar-thumb:active {
+    background-color: var(--scroll-thumb-hover);
+  }
+
+  .content-scroll::-webkit-scrollbar-button {
+    display: none;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    .content-scroll {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scroll-thumb) transparent;
+    }
+  }
+}
+
 .right {
   background: var(--right-bg);
   grid-column: 3;
@@ -899,7 +939,7 @@ onUnmounted(() => {
 }
 
 .right .resize-handle {
-  left: -6px;
+  left: 0;
 }
 
 .resize-handle:after {
@@ -908,6 +948,10 @@ onUnmounted(() => {
   width: 1px;
   position: absolute;
   inset: 0 auto 0 50%;
+}
+
+.right .resize-handle:after {
+  left: 0;
 }
 
 .resize-handle:hover:after,.resize-handle:active:after,.resize-handle:focus-visible:after {
