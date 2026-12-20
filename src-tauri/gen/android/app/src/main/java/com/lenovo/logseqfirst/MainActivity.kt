@@ -1,13 +1,18 @@
 package com.lenovo.logseqfirst
 
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.JavaScriptReplyProxy
@@ -24,6 +29,74 @@ class MainActivity : TauriActivity() {
   private val loadNotes = registerForActivityResult(
     ActivityResultContracts.OpenDocument()
   ) { transfer(it, false) }
+  private val pickImage = registerForActivityResult(
+    ActivityResultContracts.PickVisualMedia()
+  ) { image(it) }
+  private val takePhoto = registerForActivityResult(
+    ActivityResultContracts.TakePicture()
+  ) { taken -> image(if (taken) photoUri() else null) }
+
+  private fun photoFile() = File(File(cacheDir, "camera").apply { mkdirs() }, "photo.jpg")
+  private fun photoUri(): Uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile())
+
+  // Large photos are re-encoded to at most 2560 px JPEG. ImageDecoder applies the
+  // EXIF rotation, so the stored pixels are upright on every device. Small JPEG,
+  // PNG, GIF and WebP files are kept byte for byte. Rust re-checks the format.
+  private fun image(uri: Uri?) {
+    if (pending == null) return
+    val out = File(cacheDir, "image-in.bin")
+    out.delete()
+    if (uri == null) return finishTransfer("cancel")
+    thread(name = "note-image") {
+      val message = try {
+        val raw = File(cacheDir, "image-in.part")
+        checkNotNull(contentResolver.openInputStream(uri)).use { input ->
+          raw.outputStream().use { output ->
+            val buffer = ByteArray(32768)
+            var total = 0L
+            while (true) {
+              val count = input.read(buffer)
+              if (count < 0) break
+              total += count
+              if (total > 40L * 1024 * 1024) throw java.io.EOFException()
+              output.write(buffer, 0, count)
+            }
+          }
+        }
+        val type = contentResolver.getType(uri) ?: ""
+        val keep = raw.length() <= 4L * 1024 * 1024 &&
+          type in setOf("image/jpeg", "image/png", "image/gif", "image/webp")
+        if (keep || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+          check(raw.renameTo(out))
+        } else {
+          val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(raw)) { decoder, info, _ ->
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > 2560) {
+              val scale = 2560.0 / longest
+              decoder.setTargetSize(
+                (info.size.width * scale).toInt().coerceAtLeast(1),
+                (info.size.height * scale).toInt().coerceAtLeast(1)
+              )
+            }
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          }
+          out.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it)) }
+          bitmap.recycle()
+          raw.delete()
+        }
+        "ok"
+      } catch (_: java.io.EOFException) {
+        "图片超过 40 MiB，请选择较小的图片"
+      } catch (_: Exception) {
+        out.delete()
+        "无法读取这张图片，请换一张或检查存储空间"
+      } finally {
+        File(cacheDir, "image-in.part").delete()
+        photoFile().delete()
+      }
+      runOnUiThread { finishTransfer(message) }
+    }
+  }
 
   private fun finishTransfer(message: String) {
     val reply = pending
@@ -90,6 +163,13 @@ class MainActivity : TauriActivity() {
           "import" -> {
             File(cacheDir, "notes-in.json").delete()
             loadNotes.launch(arrayOf("*/*"))
+          }
+          "pick-image" -> pickImage.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+          )
+          "take-photo" -> {
+            photoFile().delete()
+            takePhoto.launch(photoUri())
           }
           else -> finishTransfer("无效的文件操作")
         }

@@ -9,6 +9,8 @@ function mockCommands() {
   const card = { id: 5, page_id: 2, content: '两加二 #card', parent_id: null }
   const answer = { id: 6, page_id: 2, content: '四', parent_id: 5 }
   let marker = 'TODO'
+  const summary = { device: 'pc', device_name: '电脑 A', notes: { received: 2, sent: 1, conflicts: 1 },
+    assets: { received: 1, sent: 0, linked: 0, failed: 0, skipped: 0 } }
   let rated = false
   const entries = []
   window.NoteDocuments = {
@@ -30,9 +32,19 @@ function mockCommands() {
         case 'restore_backup': if (args.name === 'test' && args.newName) return 2; throw Error('未选择备份')
         case 'prepare_portable_export': window.prepared = true; return
         case 'import_portable_graph': if (args.newName === '导入图谱') return 3; throw Error('图谱名不匹配')
-        case 'lan_sync':
+        case 'list_devices': return { id: 'me', name: 'Android 手机', listen: true, devices: sessionStorage.paired ? [{
+          id: 'pc', name: '电脑 A', role: 'computer', address: '192.168.1.2:45872', remote_graph_name: '原图谱',
+          auto: true, paired_at: 1, last_sync_at: Date.now(), last_error: null }] : [] }
+        case 'rename_this_device': window.renamed = args.name; return
+        case 'lan_pair':
           if (args.code !== 'test') throw Error('配对串无效')
-          return { received: 2, sent: 1, conflicts: 1 }
+          sessionStorage.paired = 1
+          return summary
+        case 'lan_sync_device': window.synced = (window.synced || 0) + 1; return summary
+        case 'set_device_auto': return
+        case 'revoke_device': delete sessionStorage.paired; return
+        case 'import_picked_image': return 'assets/0123456789ab.png'
+        case 'read_asset': return new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer
         case 'get_or_create_journal':
           page.journal_day = args.day
           return page
@@ -83,6 +95,14 @@ try {
   await field.fill('子项')
   await tap('缩进')
   await tap('提级')
+  await tap('图片')
+  await tap('相册')
+  await p.waitForFunction(() => document.querySelector('textarea')?.value === '子项\n![](assets/0123456789ab.png)')
+  await p.locator('.editing .note-image').waitFor()
+  await tap('完成')
+  await p.locator('.entry .body .note-image').first().waitFor()
+  assert.equal(await p.locator('.entry .body').first().textContent(), '移动笔记')
+  await p.locator('.entry .body').nth(1).tap()
   await tap('删除')
   await tap('确认删除')
   await tap('查找')
@@ -128,11 +148,16 @@ try {
   await p.getByText('当前图谱 · 导入图谱').waitFor()
   await tap('局域网同步')
   await p.getByLabel('配对串').fill('bad')
-  await tap('开始双向同步')
+  await tap('配对并同步')
   await p.getByText(/配对串无效/).waitFor()
   await p.getByLabel('配对串').fill(' test ')
-  await tap('开始双向同步')
-  await p.getByText(/同步完成.*1 处冲突/).waitFor()
+  await tap('配对并同步')
+  await p.getByText(/与「电脑 A」同步完成.*图片收 1.*1 处冲突/).waitFor()
+  await tap('立即同步')
+  await p.waitForFunction(() => window.synced === 1)
+  await tap('移除')
+  await tap('确认移除')
+  await p.getByText('还没有配对的电脑。').waitFor()
   assert.ok(await p.locator('main').evaluate(e => e.scrollWidth === e.clientWidth))
   await p.locator('#graph').selectOption('1')
   await tap('切换')
@@ -160,6 +185,12 @@ try {
         if (command === 'backup_status') return { hours: 24, keep: 10, entries: [] }
         if (command === 'lan_start') return { code: 'test', address: 'localhost', expires: Date.now() + 300000 }
         if (command === 'lan_stop') window.stopped = true
+        if (command === 'lan_state') return { listening: window.listening ? 45872 : null, address: '192.168.1.2' }
+        if (command === 'set_lan_listen') window.listening = args.listen
+        if (command === 'revoke_device') window.revoked = args.id
+        if (command === 'list_devices') return { id: 'pc', name: '电脑 A', listen: !!window.listening, devices: window.revoked ? [] : [{
+          id: 'phone', name: '我的手机', role: 'phone', address: null, remote_graph_name: null, auto: true,
+          paired_at: 1, last_sync_at: null, last_error: null }] }
       },
     }
   })
@@ -169,8 +200,9 @@ try {
   await start.click()
   await desktop.getByText('复制配对串').waitFor()
   assert.ok(await desktop.locator('img').evaluate(img => img.naturalWidth > 0))
-  await desktop.evaluate(() => window.events['lan-synced']({ payload: { received: 1, sent: 2, conflicts: 0 } }))
-  await desktop.getByText(/同步完成.*无冲突/).waitFor()
+  await desktop.evaluate(() => window.events['lan-synced']({ payload: { device: 'phone', device_name: '我的手机',
+    notes: { received: 1, sent: 2, conflicts: 0 }, assets: { received: 0, sent: 3, linked: 0, failed: 0, skipped: 0 } } }))
+  await desktop.getByText(/与「我的手机」同步完成.*图片收 0 发 3/).waitFor()
   await start.click()
   await desktop.getByText('复制配对串').waitFor()
   await desktop.evaluate(() => window.events['lan-error']({ payload: '连接中断' }))
@@ -179,6 +211,11 @@ try {
   await desktop.getByText('停止配对').click()
   await desktop.getByText('已停止配对。').waitFor()
   assert.ok(await desktop.evaluate(() => window.stopped))
+  await desktop.getByText('允许已配对的手机自动连接').click()
+  await desktop.getByText(/正在监听 192.168.1.2:45872/).waitFor()
+  await desktop.getByText('撤销授权').click()
+  await desktop.getByText('确认撤销').click()
+  await desktop.getByText('还没有配对的手机。').waitFor()
   console.log('电脑配对面板模拟通过')
 } finally {
   await browser?.close()

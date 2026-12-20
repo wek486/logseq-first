@@ -938,15 +938,32 @@ function saveDraft(): Promise<void> {
       let block = currentBlock(id)
       while (block && editing.value === id && draft.value !== block.content) {
         const checkCards = /#(?:card\b|\[\[\s*card\s*\]\])/i.test(block.content + '\n' + draft.value)
-        block = await invoke<Block>('update_block', {
-          id, content: draft.value, collapsed: block.collapsed, day: localDay(),
-        })
+        try {
+          block = await invoke<Block>('update_block', {
+            id, content: draft.value, collapsed: block.collapsed, day: localDay(), base: block.content,
+          })
+        } catch (cause) {
+          if (!String(cause).includes('EDIT_CONFLICT')) throw cause
+          await keepConflictingDraft(block, draft.value)
+          return
+        }
         replaceBlock(block)
         if (checkCards) await refreshReviewCount().catch(report)
       }
     })().finally(() => { saving = undefined })
   }
   return saving
+}
+
+/** 同步改写了正在编辑的块：保留对方内容，把本机输入另存为紧随其后的新块。 */
+async function keepConflictingDraft(block: Block, content: string) {
+  const created = await invoke<Block>('create_block', { pageId: block.page_id, afterId: block.id, parentId: null })
+  await invoke<Block>('update_block', { id: created.id, content, collapsed: false, day: localDay() })
+  const refreshed = await invoke<Note>('load_page', { pageId: block.page_id })
+  const index = notes.value.findIndex(({ page }) => page.id === block.page_id)
+  if (index >= 0) notes.value[index] = refreshed
+  closeEditor()
+  notice.value = '此块已在其他设备上修改，你的输入已另存为下方新块，请核对后合并'
 }
 
 function closeEditor() {

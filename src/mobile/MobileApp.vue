@@ -6,6 +6,10 @@ import MobileTasks from './MobileTasks.vue'
 import MobileReview from './MobileReview.vue'
 import MobileSearch from './MobileSearch.vue'
 import MobileData from './MobileData.vue'
+import MobileImage from './MobileImage.vue'
+import { imagePaths, withoutImages, forgetMissingImages } from './images'
+import { native } from './native'
+import { configureSync, schedule, pause, syncNow, syncState } from './sync'
 import './mobile.css'
 
 interface Page { id: number; title: string; journal_day: string | null }
@@ -36,6 +40,9 @@ const graph = ref<number>()
 const saving = ref(false)
 const storageError = ref(false)
 const recovered = ref<string>()
+const picking = ref(false)
+const imageVersion = ref(0)
+const notice = ref('')
 const journal = computed(() => note.value?.page.journal_day)
 const date = computed(() => new Date((journal.value || localDay()) + 'T12:00:00'))
 const week = computed(() => Array.from({ length: 7 }, (_, i) => {
@@ -81,9 +88,17 @@ async function flush() {
   pending = (async () => {
     while (b.content !== draft.value) {
       const content = draft.value
-      await invoke('update_block', { id: b.id, content, collapsed: b.collapsed, day: localDay() })
+      try {
+        await invoke('update_block', { id: b.id, content, collapsed: b.collapsed, day: localDay(), base: b.content })
+      } catch (e) {
+        if (!String(e).includes('EDIT_CONFLICT')) throw e
+        await keepConflict(b, content)
+        draft.value = b.content = content
+        return
+      }
       b.content = content
     }
+    schedule(20_000)
   })()
   try { await pending }
   finally {
@@ -91,6 +106,40 @@ async function flush() {
     saving.value = false
     cache(b)
   }
+}
+/** 同步改写了正在编辑的块：保留同步内容，本机输入另存为下一块。 */
+async function keepConflict(b: Block, content: string) {
+  const pageId = note.value!.page.id
+  const created = await invoke<Block>('create_block', { pageId, afterId: b.id, parentId: null })
+  await invoke('update_block', { id: created.id, content, collapsed: false, day: localDay() })
+  try { localStorage.removeItem(draftKey(b)) } catch { storageError.value = true }
+  selected.value = undefined
+  await reload()
+  notice.value = '这一块已在电脑上修改，你的输入已另存为下一块，请核对。'
+}
+async function reload() {
+  if (!note.value) return
+  const loaded = await invoke<Note>('load_page', { pageId: note.value.page.id })
+  if (note.value?.page.id === loaded.page.id && !selected.value) note.value = loaded
+}
+function cursorAt() {
+  const el = editor.value
+  return el ? el.selectionEnd ?? draft.value.length : draft.value.length
+}
+function insertImage(action: 'pick-image' | 'take-photo') {
+  picking.value = false
+  const at = cursorAt()
+  return run(async () => {
+    if (await native(action) === 'cancel') return
+    const path = await invoke<string>('import_picked_image', { graphId: graph.value })
+    const before = draft.value.slice(0, at)
+    const after = draft.value.slice(at)
+    const markup = (before && !before.endsWith('\n') ? '\n' : '') + `![](${path})` + (after && !after.startsWith('\n') ? '\n' : '')
+    draft.value = before + markup + after
+    await nextTick()
+    input()
+    await flush()
+  })
 }
 function save() {
   flush().catch(e => { error.value = '保存失败 · ' + e })
@@ -111,6 +160,7 @@ async function run(action?: () => Promise<void> | void) {
   if (busy.value || recovered.value !== undefined) return
   busy.value = true
   error.value = ''
+  notice.value = ''
   confirmDelete.value = false
   try {
     await flush()
@@ -248,23 +298,52 @@ function toggle(id: number) {
   })
 }
 function visibility() {
-  if (document.hidden) save()
-  else if (tab.value === 0 && journal.value === today && today !== localDay() && !selected.value) void day()
-  if (!document.hidden) today = localDay()
+  if (document.hidden) {
+    save()
+    pause()
+    return
+  }
+  if (tab.value === 0 && journal.value === today && today !== localDay() && !selected.value) void day()
+  today = localDay()
+  schedule(1500)
 }
 function back(event: Event) {
   if (!busy.value && !selected.value && !tab.value && journal.value === localDay()) return
   event.preventDefault()
   if (busy.value || managing.value || recovered.value !== undefined) return
   if (confirmDelete.value) confirmDelete.value = false
+  else if (picking.value) picking.value = false
   else if (selected.value) void run(finish)
   else if (tab.value && note.value) void navigate(tab.value)
   else if (tab.value === 1 && query.value) query.value = ''
   else void day()
 }
 let today = localDay()
+configureSync({
+  graph: () => graph.value,
+  ready: () => !selected.value && !busy.value && !managing.value && recovered.value === undefined && !picking.value,
+  changed: () => {
+    forgetMissingImages()
+    imageVersion.value++
+    if (!selected.value) void reload().catch(e => { error.value = String(e) })
+  },
+})
+function syncTap() {
+  if (syncState.state === 'syncing') return
+  if (syncState.state === 'paused' || syncState.state === 'none') return navigate(4)
+  void syncNow().catch(e => { error.value = String(e) })
+}
+const syncLabel = computed(() => {
+  const s = syncState
+  if (s.state === 'syncing') return '同步中…'
+  if (s.state === 'paused') return '自动同步已暂停：图谱不一致，点按处理'
+  if (s.state === 'offline') return '「' + s.device + '」暂不在线，稍后自动重试 · 点按立即同步'
+  if (s.state === 'error') return '同步失败，点按重试 · ' + s.message
+  if (s.state === 'ok') return '已与「' + s.device + '」同步 ' + new Date(s.last).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+  return ''
+})
 onMounted(() => {
-  void day()
+  void day()?.then(() => schedule(1500))
   window.addEventListener('mobile-back', back)
   window.addEventListener('pagehide', save)
   document.addEventListener('visibilitychange', visibility)
@@ -273,6 +352,7 @@ onUnmounted(() => {
   window.removeEventListener('mobile-back', back)
   window.removeEventListener('pagehide', save)
   document.removeEventListener('visibilitychange', visibility)
+  pause()
   save()
 })
 </script>
@@ -283,6 +363,7 @@ onUnmounted(() => {
       <button @click="retry">{{ selected || (!note && !tab) ? '重试' : '关闭' }}</button>
     </div>
     <div v-if="storageError" class="notice">本地草稿不可用，请保存后再离开。</div>
+    <div v-if="notice" class="notice info" role="status">{{ notice }} <button @click="notice = ''">关闭</button></div>
     <main ref="main">
       <template v-if="note">
         <button v-if="tab" class="back" @click="navigate(tab)">‹ 返回{{ tabs[tab][0] }}</button>
@@ -307,11 +388,21 @@ onUnmounted(() => {
           class="entry" :class="{ marked:target===b.id, active:selected?.id===b.id }" :style="{marginLeft:Math.min(depth,6)*14+'px'}">
           <button v-if="branch" class="bullet" :aria-label="folded.has(b.id)?'展开':'收起'" @click="toggle(b.id)">{{ folded.has(b.id) ? '▸' : '▾' }}</button>
           <span v-else class="bullet">•</span>
-          <textarea v-if="selected?.id===b.id" :ref="el => editor = el as HTMLTextAreaElement" :value="draft"
-            rows="2" placeholder="写点什么…" aria-label="编辑记录" :readonly="busy || recovered !== undefined"
-            @compositionstart="composing = true" @compositionend="composing = false; input()"
-            @input="draft = ($event.target as HTMLTextAreaElement).value; input()" @keydown.ctrl.enter.prevent="run(finish)" />
-          <button v-else class="body" @click="run(() => edit(b))">{{ b.content || '开始输入…' }}</button>
+          <div v-if="selected?.id===b.id" class="editing">
+            <textarea :ref="el => editor = el as HTMLTextAreaElement" :value="draft"
+              rows="2" placeholder="写点什么…" aria-label="编辑记录" :readonly="busy || recovered !== undefined"
+              @compositionstart="composing = true" @compositionend="composing = false; input()"
+              @input="draft = ($event.target as HTMLTextAreaElement).value; input()" @keydown.ctrl.enter.prevent="run(finish)" />
+            <div v-if="imagePaths(draft).length" class="images">
+              <MobileImage v-for="path in imagePaths(draft)" :key="path" :path="path" :version="imageVersion" />
+            </div>
+          </div>
+          <button v-else class="body" @click="run(() => edit(b))">
+            <span v-if="withoutImages(b.content) || !imagePaths(b.content).length">{{ withoutImages(b.content) || '开始输入…' }}</span>
+            <span v-if="imagePaths(b.content).length" class="images">
+              <MobileImage v-for="path in imagePaths(b.content)" :key="path" :path="path" :version="imageVersion" />
+            </span>
+          </button>
         </div>
       </template>
       <MobileSearch v-else-if="tab===1" v-model="query" @open="open" @create="create" />
@@ -329,7 +420,14 @@ onUnmounted(() => {
         <span>删除此块{{ current?.branch ? '及全部子块' : '' }}？</span>
         <button @click="confirmDelete=false">取消</button><button class="danger" @click="remove">确认删除</button>
       </div>
+      <div class="tools" v-else-if="picking">
+        <span>插入图片</span>
+        <button @click="insertImage('take-photo')">拍照</button>
+        <button @click="insertImage('pick-image')">相册</button>
+        <button @click="picking=false">取消</button>
+      </div>
       <div v-else class="tools">
+        <button :disabled="busy" @click="picking=true">图片</button>
         <button :disabled="!selected.parent_id" @click="move('outdent')">提级</button>
         <button :disabled="current?.first" @click="move('indent')">缩进</button>
         <button @click="add(selected.id)">下方新增</button>
@@ -337,7 +435,8 @@ onUnmounted(() => {
         <button class="primary" @click="run(finish)">{{ saving ? '保存中' : '完成' }}</button>
       </div>
     </footer>
-    <nav v-else aria-label="底部导航">
+    <button v-if="!selected && syncLabel" class="sync-line" :class="syncState.state" @click="syncTap">{{ syncLabel }}</button>
+    <nav v-if="!selected" aria-label="底部导航">
       <button v-for="([name,path],i) in tabs" :key="name" :disabled="managing || busy" :aria-current="tab===i ? 'page' : undefined" @click="navigate(i)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="path" /></svg>
         {{ name }}

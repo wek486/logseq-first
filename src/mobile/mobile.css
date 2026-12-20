@@ -51,3 +51,14 @@ body { margin:0; background:#fafbf9 }
 .mobile-app .notice { background:#fff3ec; padding:4px 16px; font-size:14px; overflow-wrap:anywhere; max-height:24vh; overflow:auto }
 .mobile-app .notice button { flex:none; padding:0 10px }
 .mobile-app .backup { padding:10px; overflow:auto; max-height:30vh; white-space:pre-wrap; overflow-wrap:anywhere }
+.mobile-app .entry .editing { flex:1; min-width:0 }
+.mobile-app .entry .editing textarea { width:100% }
+.mobile-app .images { display:flex; flex-wrap:wrap; gap:8px; padding:4px 0 12px }
+.mobile-app .body .images { padding-top:8px }
+.mobile-app .note-image { display:block; max-width:100%; max-height:42vh; border-radius:10px; background:#eef3f1; object-fit:contain }
+.mobile-app .note-image.loading { width:96px; height:72px }
+.mobile-app .note-image.missing { padding:10px 12px; color:var(--muted); font-size:13px }
+.mobile-app .notice.info { background:#e8f4ef; color:#155a4f }
+.mobile-app > .sync-line { flex:none; min-height:30px; padding:4px 16px; font-size:12.5px; text-align:left; color:var(--muted); background:#f3f7f5; border-top:1px solid var(--line); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.mobile-app > .sync-line.syncing,.mobile-app > .sync-line.ok { color:var(--accent) }
+.mobile-app > .sync-line:is(.error,.paused) { color:#aa3b28; background:#fff3ec }
