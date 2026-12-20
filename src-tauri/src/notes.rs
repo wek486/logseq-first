@@ -16,6 +16,8 @@ pub mod ai_io;
 pub mod backup;
 pub mod sync;
 pub mod lan;
+pub mod devices;
+pub mod files;
 #[cfg(any(target_os = "android", test))]
 pub mod portable;
 #[cfg(desktop)]
@@ -689,10 +691,22 @@ pub fn update_block(
     content: String,
     collapsed: bool,
     day: Option<String>,
+    base: Option<String>,
 ) -> Result<Block> {
     let db = database.edit()?;
-    db.transaction(|| save_block(&db, id, &content, collapsed, day.as_deref()))
+    db.transaction(|| {
+        // An editor that passes the text it started from never overwrites a
+        // change that arrived meanwhile, for example from LAN sync.
+        if let Some(base) = base
+            && get_block(&db, id)?.content != base
+        {
+            return Err(EDIT_CONFLICT.into());
+        }
+        save_block(&db, id, &content, collapsed, day.as_deref())
+    })
 }
+
+pub const EDIT_CONFLICT: &str = "EDIT_CONFLICT: 此块已被其他设备修改";
 
 fn save_block(db: &Db, id: i64, content: &str, collapsed: bool, day: Option<&str>) -> Result<Block> {
     let old = get_block(db, id)?;

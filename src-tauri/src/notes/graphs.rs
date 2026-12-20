@@ -30,14 +30,14 @@ impl Database {
         Ok(database)
     }
 
-    fn registry(&self) -> Result<Db> { Db::open(&self.root.join("graphs.sqlite3")) }
+    pub(super) fn registry(&self) -> Result<Db> { Db::open(&self.root.join("graphs.sqlite3")) }
 
     pub(super) fn path_for(&self, id: i64) -> PathBuf {
         if id == 1 { self.root.join("notes.sqlite3") }
         else { self.root.join("graphs").join(format!("{id}.sqlite3")) }
     }
 
-    pub(super) fn current_id(&self) -> Result<i64> {
+    pub(crate) fn current_id(&self) -> Result<i64> {
         self.selected.lock().map(|id| *id).map_err(|_| "无法读取当前图谱".into())
     }
 
@@ -48,6 +48,14 @@ impl Database {
     pub fn open(&self) -> Result<Db> { Db::open(&self.path()?) }
 
     pub fn asset_root(&self) -> &Path { &self.root }
+}
+
+#[cfg(desktop)]
+pub(super) fn graph_name(database: &Database, id: i64) -> Result<String> {
+    database.registry()?
+        .query("SELECT name FROM graphs WHERE id=?1", &[Int(id)], |r| r.text(0).unwrap_or_default())?
+        .pop()
+        .ok_or_else(|| "图谱不存在".into())
 }
 
 #[tauri::command]
@@ -119,7 +127,7 @@ pub fn switch_workspace_graph(database: State<Database>, id: i64) -> Result<()> 
     switch_graph(&database, id)
 }
 
-fn switch_graph(database: &Database, id: i64) -> Result<()> {
+pub(super) fn switch_graph(database: &Database, id: i64) -> Result<()> {
     // Pairing, backup and restore pin the active graph for their whole write.
     let _guard = backup::lock()?;
     let mut selected = database.selected.lock().map_err(|_| "无法切换图谱")?;

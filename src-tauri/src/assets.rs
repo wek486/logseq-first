@@ -1,5 +1,7 @@
+#[cfg(desktop)]
 mod clipboard;
 pub(crate) mod sha256;
+#[cfg(desktop)]
 pub mod video;
 
 use crate::notes::Database;
@@ -8,11 +10,11 @@ use crate::sqlite::{
     Value::{Int, Text},
 };
 use std::{fs, io::ErrorKind, path::Path};
-use tauri::{
-    State,
-    ipc::{InvokeBody, Request},
-};
+use tauri::State;
+#[cfg(desktop)]
+use tauri::ipc::{InvokeBody, Request};
 
+#[cfg(desktop)]
 #[tauri::command(async)]
 pub fn save_asset(database: State<Database>, request: Request<'_>) -> Result<String> {
     let InvokeBody::Raw(bytes) = request.body() else {
@@ -21,6 +23,7 @@ pub fn save_asset(database: State<Database>, request: Request<'_>) -> Result<Str
     save_image(&database.open()?, database.asset_root(), bytes)
 }
 
+#[cfg(desktop)]
 #[tauri::command(async)]
 pub fn copy_clipboard_images(database: State<Database>) -> Result<Vec<String>> {
     let mut images = Vec::new();
@@ -45,7 +48,7 @@ pub fn copy_clipboard_images(database: State<Database>) -> Result<Vec<String>> {
     Ok(images)
 }
 
-fn image_format(bytes: &[u8]) -> Result<(&'static str, &'static str)> {
+pub(crate) fn image_format(bytes: &[u8]) -> Result<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(("png", "image/png"))
     } else if bytes.starts_with(b"\xff\xd8\xff") {
@@ -61,7 +64,7 @@ fn image_format(bytes: &[u8]) -> Result<(&'static str, &'static str)> {
     }
 }
 
-fn save_image(db: &Db, directory: &Path, bytes: &[u8]) -> Result<String> {
+pub(crate) fn save_image(db: &Db, directory: &Path, bytes: &[u8]) -> Result<String> {
     let (extension, mime) = image_format(bytes)?;
     let hash = sha256::hex_digest(bytes);
     let assets = directory.join("assets");
@@ -145,4 +148,62 @@ fn persist_file(path: &Path, temporary: &Path, bytes: &[u8]) -> Result<bool> {
         return Err(error.to_string());
     }
     Ok(true)
+}
+
+const READ_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Content-addressed image names only: no other path can be read through this command.
+fn checked_asset_path(path: &str) -> Result<&str> {
+    let invalid = "附件路径无效";
+    let (stem, ext) = path.strip_prefix("assets/").and_then(|s| s.split_once('.')).ok_or(invalid)?;
+    if !matches!(stem.len(), 12 | 64)
+        || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !matches!(ext, "png" | "jpg" | "gif" | "webp" | "bmp")
+    {
+        return Err(invalid.into());
+    }
+    Ok(path)
+}
+
+/// The phone has no asset-protocol scope; images are read as bytes and shown as blobs.
+#[tauri::command(async)]
+pub fn read_asset(database: State<Database>, path: String) -> Result<tauri::ipc::Response> {
+    let full = database.asset_root().join(checked_asset_path(&path)?);
+    let meta = fs::metadata(&full).map_err(|_| "附件尚未同步到本机")?;
+    if !meta.is_file() || meta.len() > READ_LIMIT {
+        return Err("附件无效".into());
+    }
+    Ok(tauri::ipc::Response::new(fs::read(full).map_err(|e| e.to_string())?))
+}
+
+/// The Android picker copies the chosen or captured image to one private cache file.
+#[cfg(target_os = "android")]
+#[tauri::command(async)]
+pub fn import_picked_image(app: tauri::AppHandle, database: State<Database>, graph_id: i64) -> Result<String> {
+    use tauri::Manager;
+    let file = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("image-in.bin");
+    let result = (|| {
+        if database.current_id()? != graph_id {
+            return Err("当前图谱已切换".into());
+        }
+        if fs::metadata(&file).map_err(|_| "没有收到图片")?.len() > READ_LIMIT {
+            return Err("图片超过 64 MiB".into());
+        }
+        let bytes = fs::read(&file).map_err(|e| e.to_string())?;
+        save_image(&database.open()?, database.asset_root(), &bytes)
+    })();
+    let _ = fs::remove_file(&file);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_content_addressed_image_paths_are_readable() {
+        for bad in ["assets/../notes.sqlite3", "notes.sqlite3", "assets/0123456789ab.sqlite3", "assets/0123456789AB.png", "assets/0123456789a.png"] {
+            assert!(checked_asset_path(bad).is_err(), "{bad}");
+        }
+        assert!(checked_asset_path("assets/0123456789ab.png").is_ok());
+    }
 }

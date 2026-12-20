@@ -4,7 +4,10 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
 const LIMIT: usize = 64 * 1024 * 1024;
-const FORMAT: &str = "logseq-first.notes/1";
+// v2: unchanged pages travel as digests only. Portable files keep the v1 layout.
+const FORMAT: &str = "logseq-first.notes/2";
+#[cfg(any(target_os = "android", test))]
+const PORTABLE: &str = "logseq-first.notes/1";
 const INVALID: &str = "笔记数据格式不正确或版本不兼容";
 type Pages = BTreeMap<String, Sheet>;
 #[cfg(desktop)]
@@ -61,16 +64,28 @@ struct Envelope {
     format: String,
     uid: String,
     pages: Pages,
+    // Pages unchanged since both sides committed this digest with the receiver.
+    same: BTreeMap<String, String>,
     // Only receipts, not the titles of deleted pages or other devices' notes.
     receipts: Vec<String>,
     hidden: BTreeSet<String>,
 }
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reply {
     sender: String,
     request: String,
+    // Only the pages the phone must write. Every final page is listed in digests.
     pages: Pages,
+    digests: BTreeMap<String, String>,
     report: Report,
+}
+#[cfg(desktop)]
+/// Result of one desktop merge round.
+pub(super) enum Outcome {
+    /// Digest-only pages the desktop cannot resolve. The phone resends them in full.
+    Need(BTreeSet<String>),
+    Reply(Vec<u8>, Report),
 }
 #[cfg(any(target_os = "android", test))]
 #[derive(Serialize, Deserialize)]
@@ -317,7 +332,7 @@ pub(super) fn export_json(db: &Db) -> Result<Vec<u8>> {
     db.transaction(|| {
         let pages: Vec<_> = read_pages(db)?.into_values().collect();
         json(&Portable {
-            format: FORMAT.into(),
+            format: PORTABLE.into(),
             checksum: hash(&pages)?,
             pages,
         })
@@ -326,7 +341,7 @@ pub(super) fn export_json(db: &Db) -> Result<Vec<u8>> {
 #[cfg(any(target_os = "android", test))]
 pub(super) fn import_json(db: &Db, data: &[u8]) -> Result<()> {
     let file: Portable = parse(data)?;
-    if file.format != FORMAT || hash(&file.pages)? != file.checksum {
+    if file.format != PORTABLE || hash(&file.pages)? != file.checksum {
         return Err("备份版本不兼容或校验失败".into());
     }
     let count = file.pages.len();
@@ -371,7 +386,33 @@ fn hidden(db: &Db) -> Result<BTreeSet<String>> {
         .into_iter()
         .collect())
 }
-fn envelope(db: &Db) -> Result<Envelope> {
+fn hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// Pages whose digest still equals what this device committed with `peer` travel as digests.
+fn envelope(db: &Db, peer: Option<&str>, force: &BTreeSet<String>) -> Result<(Envelope, Pages)> {
+    let all = read_pages(db)?;
+    let base: BTreeMap<String, String> = match peer {
+        Some(peer) => db
+            .query(
+                "SELECT title_lower,digest FROM sync_base WHERE peer=?1",
+                &[Text(peer)],
+                |r| (r.text(0).unwrap(), r.text(1).unwrap()),
+            )?
+            .into_iter()
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    let mut pages = Pages::new();
+    let mut same = BTreeMap::new();
+    for (name, page) in &all {
+        let digest = hash(page)?;
+        if !force.contains(name) && base.get(name) == Some(&digest) {
+            same.insert(name.clone(), digest);
+        } else {
+            pages.insert(name.clone(), page.clone());
+        }
+    }
     let receipts = db
         .query(
             "SELECT peer,title_lower,digest FROM sync_base ORDER BY peer,title_lower",
@@ -380,17 +421,28 @@ fn envelope(db: &Db) -> Result<Envelope> {
         )?
         .into_iter()
         .collect::<Result<_>>()?;
-    Ok(Envelope {
+    let envelope = Envelope {
         format: FORMAT.into(),
         uid: uid(db)?,
-        pages: read_pages(db)?,
+        pages,
+        same,
         receipts,
         hidden: hidden(db)?,
-    })
+    };
+    Ok((envelope, all))
 }
-pub(super) fn offer(database: &Database, graph_id: i64) -> Result<Vec<u8>> {
+/// Identity of a graph for sync bookkeeping. Restored copies receive a new one.
+pub(super) fn graph_uid(database: &Database, graph_id: i64) -> Result<String> {
+    uid(&Db::open(&backup::checked_path(database, graph_id)?)?)
+}
+pub(super) fn offer(
+    database: &Database,
+    graph_id: i64,
+    peer: Option<&str>,
+    force: &BTreeSet<String>,
+) -> Result<Vec<u8>> {
     let db = Db::open(&backup::checked_path(database, graph_id)?)?;
-    db.transaction(|| json(&envelope(&db)?))
+    db.transaction(|| json(&envelope(&db, peer, force)?.0))
 }
 
 #[cfg(desktop)]
@@ -416,11 +468,32 @@ fn blank(p: &Sheet) -> bool {
 }
 
 #[cfg(desktop)]
-fn merge(db: &Db, local: &Pages, remote: Envelope) -> Result<(Pages, Report)> {
-    if remote.format != FORMAT || !valid_id(&remote.uid) {
+struct Merged {
+    pages: Pages,
+    report: Report,
+    // Digest of each page as the phone holds it now.
+    phone: BTreeMap<String, String>,
+}
+
+#[cfg(desktop)]
+fn check_envelope(remote: &Envelope) -> Result<()> {
+    if remote.format != FORMAT {
+        return Err("两端版本不同，请把手机和电脑都更新到最新版本".into());
+    }
+    if !valid_id(&remote.uid)
+        || remote.same.len() + remote.pages.len() > 100_000
+        || remote.same.iter().any(|(name, d)| {
+            name.is_empty() || !hex64(d) || remote.pages.contains_key(name) || name.contains('\0')
+        })
+    {
         return Err(INVALID.into());
     }
-    validate(&remote.pages)?;
+    validate(&remote.pages)
+}
+
+#[cfg(desktop)]
+fn merge(db: &Db, local: &Pages, remote: &Envelope) -> Result<std::result::Result<Merged, BTreeSet<String>>> {
+    check_envelope(remote)?;
     let me = uid(db)?;
     if remote.uid == me {
         return Err("两端图谱身份重复，请恢复为新图谱再同步".into());
@@ -433,9 +506,26 @@ fn merge(db: &Db, local: &Pages, remote: Envelope) -> Result<(Pages, Report)> {
         )?
         .into_iter()
         .collect();
-    let receipts: HashSet<_> = remote.receipts.into_iter().collect();
-    let mut skipped = remote.hidden;
+    let receipts: HashSet<_> = remote.receipts.iter().cloned().collect();
+    let mut skipped = remote.hidden.clone();
     skipped.extend(hidden(db)?);
+    let unchanged = |name: &str, h: &str| -> Result<bool> {
+        Ok(receipts.contains(&hash(&(&me, name, h))?))
+    };
+    // A digest-only page is usable when both sides recorded that digest at their
+    // last commit with each other and the desktop still has the page.
+    let mut need = BTreeSet::new();
+    for (name, d) in &remote.same {
+        if skipped.contains(&digest(name.as_bytes())) {
+            continue;
+        }
+        if !local.contains_key(name) || base.get(name) != Some(d) || !unchanged(name, d)? {
+            need.insert(name.clone());
+        }
+    }
+    if !need.is_empty() {
+        return Ok(Err(need));
+    }
     let mut merged = local.clone();
     merged.retain(|k, _| !skipped.contains(&digest(k.as_bytes())));
     let mut report = Report::default();
@@ -455,12 +545,10 @@ fn merge(db: &Db, local: &Pages, remote: Envelope) -> Result<(Pages, Report)> {
         let mobile_hash = hash(mobile)?;
         // A receipt records what the phone actually committed. A lost reply
         // cannot advance this proof even when the desktop transaction succeeded.
-        let unchanged =
-            |h: &str| -> Result<bool> { Ok(receipts.contains(&hash(&(&me, name, h))?)) };
-        if unchanged(&mobile_hash)? {
+        if unchanged(name, &mobile_hash)? {
             continue;
         }
-        if (old == Some(&pc_hash) && unchanged(&pc_hash)?)
+        if (old == Some(&pc_hash) && unchanged(name, &pc_hash)?)
             || (old.is_none() && blank(pc) && !blank(mobile))
         {
             merged.insert(name.clone(), mobile.clone());
@@ -486,6 +574,7 @@ fn merge(db: &Db, local: &Pages, remote: Envelope) -> Result<(Pages, Report)> {
                     && [&merged, &remote.pages]
                         .iter()
                         .all(|pages| pages.get(&key).is_none_or(|v| v == &copy))
+                    && remote.same.get(&key).is_none_or(|d| hash(&copy).is_ok_and(|h| &h == d))
                 {
                     merged.insert(key, copy);
                     break;
@@ -495,11 +584,16 @@ fn merge(db: &Db, local: &Pages, remote: Envelope) -> Result<(Pages, Report)> {
             report.conflicts += 1;
         }
     }
-    for (k, p) in &merged {
-        report.received += usize::from(local.get(k) != Some(p));
-        report.sent += usize::from(remote.pages.get(k) != Some(p));
+    let mut phone = remote.same.clone();
+    for (name, page) in &remote.pages {
+        phone.insert(name.clone(), hash(page)?);
     }
-    Ok((merged, report))
+    for (k, p) in &merged {
+        let h = hash(p)?;
+        report.received += usize::from(local.get(k) != Some(p));
+        report.sent += usize::from(phone.get(k) != Some(&h));
+    }
+    Ok(Ok(Merged { pages: merged, report, phone }))
 }
 
 fn apply(
@@ -528,11 +622,7 @@ fn apply(
     Ok(())
 }
 #[cfg(desktop)]
-pub(super) fn exchange(
-    database: &Database,
-    graph_id: i64,
-    offer: &[u8],
-) -> Result<(Vec<u8>, Report)> {
+pub(super) fn exchange(database: &Database, graph_id: i64, offer: &[u8]) -> Result<Outcome> {
     let remote: Envelope = parse(offer)?;
     let peer = remote.uid.clone();
     let _lock = backup::lock()?;
@@ -540,26 +630,47 @@ pub(super) fn exchange(
     let db = database.edit()?;
     db.transaction(|| {
         let local = read_pages(&db)?;
-        let (pages, report) = merge(&db, &local, remote)?;
+        let merged = match merge(&db, &local, &remote)? {
+            Ok(merged) => merged,
+            Err(need) => return Ok(Outcome::Need(need)),
+        };
+        let mut digests = BTreeMap::new();
+        let mut pages = Pages::new();
+        for (name, page) in &merged.pages {
+            let h = hash(page)?;
+            if merged.phone.get(name) != Some(&h) {
+                pages.insert(name.clone(), page.clone());
+            }
+            digests.insert(name.clone(), h);
+        }
         let reply = Reply {
             sender: uid(&db)?,
             request: digest(offer),
             pages,
-            report: report.clone(),
+            digests,
+            report: merged.report.clone(),
         };
         let bytes = json(&reply)?;
-        apply(database, graph_id, &db, &peer, &local, &reply.pages)?;
-        Ok((bytes, report))
+        apply(database, graph_id, &db, &peer, &local, &merged.pages)?;
+        Ok(Outcome::Reply(bytes, merged.report))
     })
 }
+/// The phone recomputes its offer to detect edits made during the exchange, then
+/// verifies every final page against the desktop digest before committing anything.
 pub(super) fn finish(
     database: &Database,
     graph_id: i64,
     offer: &[u8],
     reply: &[u8],
+    force: &BTreeSet<String>,
 ) -> Result<Report> {
     let mut response: Reply = parse(reply)?;
-    if !valid_id(&response.sender) || response.request != digest(offer) {
+    if !valid_id(&response.sender)
+        || response.request != digest(offer)
+        || response.digests.len() > 100_000
+        || response.digests.values().any(|d| !hex64(d))
+        || response.pages.keys().any(|k| !response.digests.contains_key(k))
+    {
         return Err(INVALID.into());
     }
     validate(&response.pages)?;
@@ -567,18 +678,23 @@ pub(super) fn finish(
     backup::checked_path(database, graph_id)?;
     let db = database.edit()?;
     db.transaction(|| {
-        let now = envelope(&db)?;
+        let (now, local) = envelope(&db, Some(&response.sender), force)?;
         if json(&now)? != offer {
-            return Err("同步期间手机笔记已修改，未覆盖本机内容，请重新配对".into());
+            return Err("同步期间手机笔记已修改，未覆盖本机内容，请稍后重试".into());
         }
-        apply(
-            database,
-            graph_id,
-            &db,
-            &response.sender,
-            &now.pages,
-            &response.pages,
-        )?;
+        let mut after = Pages::new();
+        for (name, expected) in &response.digests {
+            let page = response
+                .pages
+                .remove(name)
+                .or_else(|| local.get(name).cloned())
+                .ok_or(INVALID)?;
+            if &hash(&page)? != expected {
+                return Err("同步数据校验失败，未写入任何内容".into());
+            }
+            after.insert(name.clone(), page);
+        }
+        apply(database, graph_id, &db, &response.sender, &local, &after)?;
         std::mem::swap(&mut response.report.received, &mut response.report.sent);
         Ok(response.report)
     })
@@ -603,10 +719,31 @@ mod tests {
         std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
         result
     }
+    struct Talk {
+        offer: Vec<u8>,
+        reply: Vec<u8>,
+        force: BTreeSet<String>,
+        report: Report,
+        rounds: usize,
+    }
+    // Mirrors the LAN client: resend digest-only pages in full when the desktop asks.
+    fn talk(pc: &Database, mobile: &Database) -> Result<Talk> {
+        let peer = graph_uid(pc, 1)?;
+        let mut force = BTreeSet::new();
+        for rounds in 1..=2 {
+            let data = offer(mobile, 1, Some(&peer), &force)?;
+            match exchange(pc, 1, &data)? {
+                Outcome::Need(need) => force = need,
+                Outcome::Reply(reply, report) => {
+                    return Ok(Talk { offer: data, reply, force, report, rounds });
+                }
+            }
+        }
+        Err("too many rounds".into())
+    }
     fn round(pc: &Database, mobile: &Database) -> Result<Report> {
-        let data = offer(mobile, 1)?;
-        let (reply, _) = exchange(pc, 1, &data)?;
-        finish(mobile, 1, &data, &reply)
+        let t = talk(pc, mobile)?;
+        finish(mobile, 1, &t.offer, &t.reply, &t.force)
     }
     fn contents(db: &Database) -> Result<Vec<String>> {
         db.open()?
@@ -621,9 +758,7 @@ mod tests {
             assert_eq!(round(pc, m)?.received, 1);
             pc.open()?.batch("UPDATE blocks SET content='PC'")?;
             m.open()?.batch("UPDATE blocks SET content='Android'")?;
-            let data = offer(m, 1)?;
-            let (_, r) = exchange(pc, 1, &data)?;
-            assert_eq!(r.conflicts, 1);
+            assert_eq!(talk(pc, m)?.report.conflicts, 1);
             // Lost reply. Re-run the complete handshake before either peer edits again.
             round(pc, m)?;
             for db in [pc, m] {
@@ -642,10 +777,9 @@ mod tests {
             assert_eq!(round(pc, m)?.sent, 1);
             assert_eq!(contents(pc)?, ["手机"]);
             pc.open()?.batch("UPDATE blocks SET content='电脑'")?;
-            let data = offer(m, 1)?;
-            let (reply, _) = exchange(pc, 1, &data)?;
+            let t = talk(pc, m)?;
             m.open()?.batch("UPDATE blocks SET content='并发'")?;
-            assert!(finish(m, 1, &data, &reply).is_err());
+            assert!(finish(m, 1, &t.offer, &t.reply, &t.force).is_err());
             assert_eq!(contents(m)?, ["并发"]);
             assert_eq!(round(pc, m)?.conflicts, 1);
             m.open()?.batch("DELETE FROM blocks WHERE content='电脑'")?;
@@ -657,6 +791,47 @@ mod tests {
                 .batch("UPDATE blocks SET content='不覆盖回收站'")?;
             assert_eq!(round(pc, m)?.sent, 0);
             assert_eq!(contents(pc)?, ["并发"]);
+            Ok(())
+        })
+    }
+    #[test]
+    fn unchanged_pages_travel_as_digests_and_tampering_is_rejected() -> Result<()> {
+        pair(|pc, m| {
+            let db = pc.open()?;
+            for i in 0..20 {
+                db.batch(&format!(
+                    "INSERT INTO pages(title,title_lower) VALUES('页{i}','页{i}');
+                     INSERT INTO blocks(page_id,position,content) VALUES(last_insert_rowid(),0,'内容{i}')"
+                ))?;
+            }
+            assert_eq!(round(pc, m)?.received, 21);
+            m.open()?.batch("UPDATE blocks SET content='手机改' WHERE content='内容3'")?;
+            pc.open()?.batch("UPDATE blocks SET content='电脑改' WHERE content='内容7'")?;
+            let t = talk(pc, m)?;
+            let sent: Envelope = parse(&t.offer)?;
+            assert_eq!((sent.pages.len(), sent.same.len()), (1, 20));
+            let reply: Reply = parse(&t.reply)?;
+            assert_eq!(reply.pages.keys().collect::<Vec<_>>(), ["页7"]);
+            assert_eq!(reply.digests.len(), 21);
+            // A reply whose page does not match its digest is refused as a whole.
+            let mut forged: Reply = parse(&t.reply)?;
+            forged.pages.get_mut("页7").unwrap().blocks[0].content = "篡改".into();
+            assert!(finish(m, 1, &t.offer, &json(&forged)?, &t.force).is_err());
+            assert!(contents(m)?.contains(&"内容7".to_string()));
+            finish(m, 1, &t.offer, &t.reply, &t.force)?;
+            assert!(contents(m)?.contains(&"电脑改".to_string()));
+            assert!(contents(pc)?.contains(&"手机改".to_string()));
+            // Pages the desktop lost entirely are requested in full and restored.
+            pc.open()?.batch("DELETE FROM pages WHERE title='页5'")?;
+            let t = talk(pc, m)?;
+            assert_eq!((t.rounds, t.force.len()), (2, 1));
+            finish(m, 1, &t.offer, &t.reply, &t.force)?;
+            assert!(contents(pc)?.contains(&"内容5".to_string()));
+            let r = round(pc, m)?;
+            assert_eq!((r.sent, r.received, r.conflicts), (0, 0, 0));
+            let t = talk(pc, m)?;
+            let sent: Envelope = parse(&t.offer)?;
+            assert!(sent.pages.is_empty());
             Ok(())
         })
     }

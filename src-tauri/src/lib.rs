@@ -4,12 +4,7 @@ mod ai;
 mod catalog;
 #[cfg(desktop)]
 mod frame;
-#[cfg(desktop)]
 mod assets;
-#[cfg(mobile)]
-mod assets {
-    pub(crate) mod sha256;
-}
 #[cfg(desktop)]
 mod login;
 #[cfg(desktop)]
@@ -58,7 +53,13 @@ macro_rules! note_handler {
             notes::backup::backup_settings,
             notes::backup::restore_backup,
             notes::history::restore_version,
-            notes::lan::lan_sync,
+            notes::lan::lan_pair,
+            notes::lan::lan_sync_device,
+            notes::devices::list_devices,
+            notes::devices::revoke_device,
+            notes::devices::set_device_auto,
+            notes::devices::rename_this_device,
+            assets::read_asset,
             notes::find_pages,
             notes::search::search_notes,
             notes::list_page_choices,
@@ -122,6 +123,7 @@ pub fn run() {
             app.state::<mcp::McpServer>().restart(app.handle());
             mcp::McpServer::watch(app.handle().clone());
             app.manage(notes::lan::Lan::default());
+            notes::lan::refresh(app.handle());
             tray::install(app)?;
         }
         Ok(())
@@ -131,6 +133,7 @@ pub fn run() {
     let builder = builder.invoke_handler(note_handler!(
         notes::portable::prepare_portable_export,
         notes::portable::import_portable_graph,
+        assets::import_picked_image,
     ));
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(note_handler!());
@@ -171,6 +174,8 @@ pub fn run() {
             assets::video::copy_clipboard_video,
             notes::lan::lan_start,
             notes::lan::lan_stop,
+            notes::lan::lan_state,
+            notes::devices::set_lan_listen,
             notes::backup::open_backup_folder,
             notes::workspace::export_note_graph,
             notes::workspace::import_note_pages,
