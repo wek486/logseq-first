@@ -13,6 +13,7 @@ import { imagePaths, videoPaths, videoMarkup, forgetMissingImages } from './imag
 import { completeLink, cycleHeading, cycleTask, linkQuery, pageLink, toggleWrap, type Edit } from './format'
 import { native, openExternal } from './native'
 import { configureSync, schedule, pause, syncNow, syncState } from './sync'
+import { refreshReminders, takeTarget } from './reminders'
 import './mobile.css'
 
 interface Page { id: number; title: string; journal_day: string | null }
@@ -286,7 +287,18 @@ async function run(action?: () => Promise<void> | void) {
     await flush()
     await action?.()
   } catch (e) { error.value = String(e) }
-  finally { busy.value = false }
+  finally {
+    busy.value = false
+    // 保存、勾选、删除都可能改动任务，提醒随之重排。
+    refreshReminders()
+  }
+}
+/** 点开了任务提醒通知：打开任务所在页并定位到任务。 */
+async function openTarget() {
+  const t = await takeTarget()
+  if (!t) return
+  for (let i = 0; i < 50 && (busy.value || managing.value); i++) await new Promise(r => setTimeout(r, 100))
+  await open(t.page, t.block)
 }
 function finish() {
   selected.value = undefined
@@ -299,7 +311,21 @@ function retry() {
 }
 async function locate(id: number) {
   await nextTick()
-  document.getElementById('row-' + id)?.scrollIntoView({ block: 'center' })
+  const center = () => document.getElementById('row-' + id)?.scrollIntoView({ block: 'center' })
+  center()
+  // 上方的图片和视频随后才知道高度，会把目标块挤出屏幕；加载完成时重新对准，用户开始滑动后不再干预。
+  const el = main.value
+  if (!el) return
+  const media = (e: Event) => { if (e.target instanceof HTMLImageElement || e.target instanceof HTMLVideoElement) center() }
+  const stop = () => {
+    el.removeEventListener('load', media, true)
+    el.removeEventListener('loadedmetadata', media, true)
+    el.removeEventListener('touchstart', stop)
+  }
+  el.addEventListener('load', media, true)
+  el.addEventListener('loadedmetadata', media, true)
+  el.addEventListener('touchstart', stop, { passive: true })
+  setTimeout(stop, 4000)
 }
 async function edit(b: Block) {
   selected.value = b
@@ -430,6 +456,8 @@ function visibility() {
   if (tab.value === 0 && journal.value === today && today !== localDay() && !selected.value) void day()
   today = localDay()
   schedule(1500)
+  refreshReminders(300)
+  void openTarget()
 }
 function back(event: Event) {
   if (!busy.value && !selected.value && !tab.value && !trail.value.length && journal.value === localDay()) return
@@ -450,6 +478,7 @@ configureSync({
   changed: () => {
     forgetMissingImages()
     imageVersion.value++
+    refreshReminders()
     if (!selected.value) void reload().catch(e => { error.value = String(e) })
   },
 })
@@ -468,7 +497,9 @@ const syncLabel = computed(() => {
   return ''
 })
 onMounted(() => {
-  void day()?.then(() => schedule(1500))
+  void day()?.then(() => schedule(1500)).then(openTarget)
+  refreshReminders(500)
+  window.addEventListener('task-target', openTarget)
   window.addEventListener('mobile-back', back)
   window.addEventListener('pagehide', save)
   document.addEventListener('visibilitychange', visibility)
@@ -476,6 +507,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   window.removeEventListener('mobile-back', back)
+  window.removeEventListener('task-target', openTarget)
   window.removeEventListener('pagehide', save)
   document.removeEventListener('visibilitychange', visibility)
   document.removeEventListener('selectionchange', trackCursor)

@@ -1,11 +1,13 @@
 package com.lenovo.logseqfirst
 
+import android.Manifest
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -24,6 +26,15 @@ import kotlin.concurrent.thread
 
 class MainActivity : TauriActivity() {
   private var pending: JavaScriptReplyProxy? = null
+  private var web: WebView? = null
+  /** "页面:块" of a tapped reminder, taken once by the web side. */
+  private var target: String? = null
+  private val askNotify = registerForActivityResult(
+    ActivityResultContracts.RequestPermission()
+  ) { granted ->
+    if (granted) Reminders.run(this)
+    finishTransfer(if (granted) "ok" else "denied")
+  }
   private val saveNotes = registerForActivityResult(
     ActivityResultContracts.CreateDocument("application/json")
   ) { transfer(it, true) }
@@ -218,6 +229,10 @@ class MainActivity : TauriActivity() {
       pending = reply
       val data = message.data ?: ""
       try {
+        if (data.startsWith("remind:")) {
+          Reminders.replace(this, data.removePrefix("remind:"))
+          return@addWebMessageListener finishTransfer("ok")
+        }
         if (data.startsWith("open:")) {
           // Links in notes open in the user's browser or mail app; only web and mail addresses.
           val uri = Uri.parse(data.removePrefix("open:"))
@@ -245,6 +260,28 @@ class MainActivity : TauriActivity() {
             cameraFile("video.mp4").delete()
             recordVideo.launch(cameraUri("video.mp4"))
           }
+          "remind-status" -> finishTransfer(
+            "notify=${if (Reminders.notificationsOn(this)) 1 else 0};exact=${if (Reminders.exactAllowed(this)) 1 else 0}"
+          )
+          "take-target" -> {
+            val taken = target ?: "none"
+            target = null
+            finishTransfer(taken)
+          }
+          "notify-permission" -> when {
+            Reminders.notificationsOn(this) -> finishTransfer("ok")
+            Build.VERSION.SDK_INT >= 33 && shouldAsk() -> askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+            else -> {
+              startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+              finishTransfer("settings")
+            }
+          }
+          "exact-settings" -> {
+            if (Build.VERSION.SDK_INT >= 31) {
+              startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+            }
+            finishTransfer("ok")
+          }
           else -> finishTransfer("无效的文件操作")
         }
       } catch (_: android.content.ActivityNotFoundException) {
@@ -255,12 +292,36 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  // The system dialog can be shown until the user has declined twice; after that only settings help.
+  private fun shouldAsk(): Boolean {
+    val prefs = getSharedPreferences("task-reminders", MODE_PRIVATE)
+    val asked = prefs.getBoolean("asked", false)
+    if (asked && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) return false
+    prefs.edit().putBoolean("asked", true).apply()
+    return true
+  }
+
+  private fun takeTarget(intent: Intent?) {
+    val page = intent?.getLongExtra(Reminders.EXTRA_PAGE, 0) ?: 0
+    val block = intent?.getLongExtra(Reminders.EXTRA_BLOCK, 0) ?: 0
+    if (page <= 0 || block <= 0) return
+    target = "$page:$block"
+    intent?.removeExtra(Reminders.EXTRA_PAGE)
+    web?.evaluateJavascript("window.dispatchEvent(new Event('task-target'))", null)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    takeTarget(intent)
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.light(0, 0x66000000),
       navigationBarStyle = SystemBarStyle.light(0, 0x66000000)
     )
     super.onCreate(savedInstanceState)
+    if (savedInstanceState == null) takeTarget(intent)
     // WebView versions differ in how they expose the IME and three-button bar to CSS.
     val content = findViewById<View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
@@ -276,6 +337,7 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    web = webView
     installDocuments(webView)
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {

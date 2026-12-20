@@ -9,6 +9,7 @@ function mockCommands() {
   const card = { id: 5, page_id: 2, content: '两加二 #card', parent_id: null }
   const answer = { id: 6, page_id: 2, content: '四', parent_id: 5 }
   let marker = 'TODO'
+  let timing = { deadline_at: null, reminder_minutes: null, day: null }
   const summary = { device: 'pc', device_name: '电脑 A', notes: { received: 2, sent: 1, conflicts: 1 },
     assets: { received: 1, sent: 0, linked: 0, failed: 0, skipped: 0 } }
   let rated = false
@@ -17,7 +18,12 @@ function mockCommands() {
     postMessage(action) {
       if (action === 'export' && !window.prepared) throw Error('未准备导出文件')
       const kind = { 'take-photo': 'image', 'pick-media': 'image', 'pick-image': 'image', 'record-video': 'video' }
-      this.onmessage({ data: kind[action] ?? 'ok' })
+      if (action.startsWith('remind:')) window.alarms = JSON.parse(action.slice(7))
+      if (action === 'notify-permission') window.notifyStatus = 'notify=1;exact=1'
+      const reply = action === 'remind-status' ? window.notifyStatus ?? 'notify=0;exact=1'
+        : action === 'take-target' ? (window.target ?? 'none') : kind[action] ?? 'ok'
+      if (action === 'take-target') window.target = undefined
+      this.onmessage({ data: reply })
     },
   }
   window.__TAURI_INTERNALS__ = {
@@ -74,7 +80,10 @@ function mockCommands() {
           return
         case 'search_notes':
           return { hits: [{ page_id: 1, block_id: 1, title: '日志', snippet: blocks[0]?.content }], more: false }
-        case 'list_tasks': return [{ page_id: 1, block_id: 1, content: 'TODO 整理', marker }]
+        case 'list_tasks': return [{ page_id: 1, block_id: 1, title: '2026-12-20', content: marker + ' 整理', marker,
+          deadline_at: timing.deadline_at, reminder_minutes: timing.reminder_minutes, progress: null,
+          deadline_day: timing.day, scheduled_day: null, children: 0, done: 0 }]
+        case 'set_task_timing': timing = { ...args.timing, day: args.deadlineDay }; return {}
         case 'set_blocks_marker': {
           marker = args.marker
           const hit = blocks.find(b => args.blockIds.includes(b.id))
@@ -194,6 +203,33 @@ try {
   assert.ok(await p.locator('main').evaluate(e => e.scrollWidth === e.clientWidth))
   await tap('任务')
   await p.locator('.check').tap()
+  await tap('已完成 1')
+  await p.locator('.check').tap()
+  await tap('未完成 1')
+  // 设置截止时间和提前提醒：首次设置时请求通知权限，提醒交给系统排程。
+  await p.getByRole('button', { name: /^设置截止和提醒/ }).tap()
+  const when = await p.evaluate(() => {
+    const d = new Date(Date.now() + 3 * 3600_000)
+    const pad = n => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:00`
+  })
+  await p.locator('.timing input[type=datetime-local]').fill(when)
+  assert.equal(await p.locator('.timing select').inputValue(), '30')
+  await p.locator('.timing select').selectOption('60')
+  await tap('保存')
+  await p.getByText('提前 1 小时提醒').waitFor()
+  await p.waitForFunction(() => window.alarms?.length === 2 && window.notifyStatus)
+  const alarms = await p.evaluate(() => window.alarms)
+  const due = new Date(when).getTime()
+  assert.deepEqual(alarms.map(a => [a.key, a.at, a.title]), [['1:soon:' + due + ':60', due - 3600_000, '整理'], ['1:due:' + due, due, '整理']])
+  assert.equal(await p.locator('.hint').count(), 0)
+  // 点开提醒通知：打开任务所在页并标出任务。
+  await p.evaluate(() => { window.target = '1:1'; dispatchEvent(new Event('task-target')) })
+  await p.locator('.entry.marked').waitFor()
+  // 勾选完成后提醒撤销。
+  await tap('任务')
+  await p.locator('.check').tap()
+  await p.waitForFunction(() => window.alarms?.length === 0)
   await tap('已完成 1')
   await p.locator('.check').tap()
   await tap('未完成 1')
