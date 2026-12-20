@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { describe, resume, schedule, syncNow, syncState, type Device, type Devices, type Summary } from '../mobile/sync'
+import { describe, forgetDevice, recordSync, resume, schedule, syncNow, syncState, type Device, type Devices, type Summary } from '../mobile/sync'
 
 type Pair = { code: string; address: string; expires: number }
 type LanState = { listening: number | null; address: string | null }
@@ -92,7 +92,9 @@ async function pairPhone() {
   if (deviceName.value.trim() && deviceName.value.trim() !== list.value?.name) {
     await invoke('rename_this_device', { name: deviceName.value })
   }
-  done(await invoke<Summary>('lan_pair', { graphId: props.graphId, code: code.value.trim() }))
+  const result = await invoke<Summary>('lan_pair', { graphId: props.graphId, code: code.value.trim() })
+  done(result)
+  recordSync(result)
   resume()
   schedule()
 }
@@ -108,6 +110,7 @@ async function setAuto(device: Device, auto: boolean) {
 }
 async function revoke(device: Device) {
   await invoke('revoke_device', { id: device.id })
+  if (props.mobile) forgetDevice(device.name)
   removing.value = ''
   message.value = props.mobile ? '已移除「' + device.name + '」，需要时可重新配对。' : '已撤销「' + device.name + '」的授权，它将无法再连接本机。'
   await load()
@@ -137,7 +140,7 @@ onUnmounted(() => {
 <template>
   <div class="lan">
     <template v-if="mobile">
-      <p>首次配对需要电脑上的一次性配对串，之后手机在前台时会自动同步：打开应用、回到前台、停止编辑后以及每 2 分钟。同步笔记和笔记里的图片，视频不传输。</p>
+      <p>首次配对需要电脑上的一次性配对串，之后手机在前台时会自动同步：打开应用、回到前台、停止编辑后以及每 2 分钟。同步笔记、图片和手机里的视频；电脑上的视频要在笔记中点「下载到本机」后才传到手机。</p>
       <div v-if="syncState.state === 'paused'" class="warn" role="alert">
         {{ syncState.message }}
       </div>
@@ -174,7 +177,7 @@ onUnmounted(() => {
       </form>
     </template>
     <template v-else>
-      <p>两端连接同一可信局域网。手机首次需要扫描一次性配对串，之后会在前台自动同步当前图谱，包括笔记中引用的图片。双方修改同一页时，保留电脑原页并另存手机副本。</p>
+      <p>两端连接同一可信局域网。手机首次需要扫描一次性配对串，之后会在前台自动同步当前图谱，包括笔记中引用的图片和手机拍摄的视频（电脑上的视频由手机按需下载）。双方修改同一页时，保留电脑原页并另存手机副本。</p>
       <label class="toggle">
         <input type="checkbox" :checked="list?.listen" :disabled="pending" @change="run(() => setListen(($event.target as HTMLInputElement).checked))" />
         允许已配对的手机自动连接

@@ -60,6 +60,7 @@ macro_rules! note_handler {
             notes::devices::set_device_auto,
             notes::devices::rename_this_device,
             assets::read_asset,
+            notes::lan::lan_progress,
             notes::find_pages,
             notes::search::search_notes,
             notes::list_page_choices,
@@ -115,6 +116,13 @@ pub fn run() {
         std::fs::create_dir_all(&directory)?;
         app.manage(notes::Database::new(directory.clone()).map_err(std::io::Error::other)?);
         notes::backup::start(app.handle().clone());
+        #[cfg(mobile)]
+        {
+            // Videos play straight from the asset store; nothing else is reachable.
+            let assets = directory.join("assets");
+            std::fs::create_dir_all(&assets)?;
+            app.asset_protocol_scope().allow_directory(&assets, false).map_err(std::io::Error::other)?;
+        }
         #[cfg(desktop)]
         {
             app.manage(assets::video::VideoImports::default());
@@ -134,6 +142,8 @@ pub fn run() {
         notes::portable::prepare_portable_export,
         notes::portable::import_portable_graph,
         assets::import_picked_image,
+        assets::import_picked_video,
+        assets::video_file,
     ));
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(note_handler!());

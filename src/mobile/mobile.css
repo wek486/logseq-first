@@ -64,3 +64,10 @@ body { margin:0; background:#fafbf9 }
 .mobile-app > .sync-line { flex:none; min-height:30px; padding:4px 16px; font-size:12.5px; text-align:left; color:var(--muted); background:#f3f7f5; border-top:1px solid var(--line); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .mobile-app > .sync-line.syncing,.mobile-app > .sync-line.ok { color:var(--accent) }
 .mobile-app > .sync-line:is(.error,.paused) { color:#aa3b28; background:#fff3ec }
+.mobile-app .entry .view { flex:1; min-width:0 }
+.mobile-app .entry .view .body { width:100% }
+.mobile-app .videos { display:flex; flex-direction:column; gap:8px; padding:0 0 12px }
+.mobile-app .note-video { display:block; width:100%; max-height:50vh; border-radius:10px; background:#111 }
+.mobile-app .note-video.loading { height:96px; background:#eef3f1 }
+.mobile-app .note-video.missing { background:#eef3f1; padding:10px 12px; color:var(--muted); font-size:13px; line-height:1.6 }
+.mobile-app .note-video.missing button { color:var(--accent); font-weight:600; padding:0 4px; min-height:32px }

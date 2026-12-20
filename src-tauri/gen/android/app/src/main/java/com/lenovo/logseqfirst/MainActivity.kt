@@ -32,12 +32,70 @@ class MainActivity : TauriActivity() {
   private val pickImage = registerForActivityResult(
     ActivityResultContracts.PickVisualMedia()
   ) { image(it) }
+  private val pickMedia = registerForActivityResult(
+    ActivityResultContracts.PickVisualMedia()
+  ) { uri ->
+    if (uri != null && contentResolver.getType(uri)?.startsWith("video/") == true) video(uri) else image(uri)
+  }
   private val takePhoto = registerForActivityResult(
     ActivityResultContracts.TakePicture()
   ) { taken -> image(if (taken) photoUri() else null) }
+  private val recordVideo = registerForActivityResult(
+    ActivityResultContracts.CaptureVideo()
+  ) { taken -> video(if (taken) cameraUri("video.mp4") else null) }
 
-  private fun photoFile() = File(File(cacheDir, "camera").apply { mkdirs() }, "photo.jpg")
-  private fun photoUri(): Uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile())
+  private fun cameraFile(name: String) = File(File(cacheDir, "camera").apply { mkdirs() }, name)
+  private fun cameraUri(name: String): Uri =
+    FileProvider.getUriForFile(this, "$packageName.fileprovider", cameraFile(name))
+  private fun photoFile() = cameraFile("photo.jpg")
+  private fun photoUri(): Uri = cameraUri("photo.jpg")
+
+  // A recording is already in our cache and is only renamed. A gallery video is
+  // copied once. Rust checks the type and moves the file into the asset store.
+  private fun video(uri: Uri?) {
+    if (pending == null) return
+    val out = File(cacheDir, "video-in.bin")
+    out.delete()
+    if (uri == null) {
+      cameraFile("video.mp4").delete()
+      return finishTransfer("cancel")
+    }
+    thread(name = "note-video") {
+      val recorded = cameraFile("video.mp4")
+      val part = File(cacheDir, "video-in.part")
+      val message = try {
+        if (uri == cameraUri("video.mp4")) {
+          check(recorded.length() > 0)
+          check(recorded.renameTo(out))
+        } else {
+          checkNotNull(contentResolver.openInputStream(uri)).use { input ->
+            part.outputStream().use { output ->
+              val buffer = ByteArray(256 * 1024)
+              var total = 0L
+              while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > 2048L * 1024 * 1024) throw java.io.EOFException()
+                output.write(buffer, 0, count)
+              }
+            }
+          }
+          check(part.renameTo(out))
+        }
+        "video"
+      } catch (_: java.io.EOFException) {
+        "视频超过 2 GiB，请选择较短的视频"
+      } catch (_: Exception) {
+        out.delete()
+        "没有收到视频，请重试或检查存储空间"
+      } finally {
+        part.delete()
+        recorded.delete()
+      }
+      runOnUiThread { finishTransfer(message) }
+    }
+  }
 
   // Large photos are re-encoded to at most 2560 px JPEG. ImageDecoder applies the
   // EXIF rotation, so the stored pixels are upright on every device. Small JPEG,
@@ -84,7 +142,7 @@ class MainActivity : TauriActivity() {
           bitmap.recycle()
           raw.delete()
         }
-        "ok"
+        "image"
       } catch (_: java.io.EOFException) {
         "图片超过 40 MiB，请选择较小的图片"
       } catch (_: Exception) {
@@ -167,12 +225,21 @@ class MainActivity : TauriActivity() {
           "pick-image" -> pickImage.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
           )
+          "pick-media" -> pickMedia.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+          )
           "take-photo" -> {
             photoFile().delete()
             takePhoto.launch(photoUri())
           }
+          "record-video" -> {
+            cameraFile("video.mp4").delete()
+            recordVideo.launch(cameraUri("video.mp4"))
+          }
           else -> finishTransfer("无效的文件操作")
         }
+      } catch (_: android.content.ActivityNotFoundException) {
+        finishTransfer("这台手机没有可用的相机或相册应用")
       } catch (_: Exception) {
         finishTransfer("无法打开系统文件选择器")
       }

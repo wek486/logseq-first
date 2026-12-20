@@ -1,29 +1,39 @@
-use super::{AssetInfo, clipboard::clipboard_paths, register_asset, sha256};
+#[cfg(desktop)]
+use super::clipboard::clipboard_paths;
+use super::{AssetInfo, register_asset, sha256};
 use crate::{
     notes::Database,
     sqlite::{Db, Result},
 };
+#[cfg(desktop)]
+use std::{collections::HashMap, io::Write, sync::Mutex};
 use std::{
-    collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(desktop)]
 use tauri::{
     State,
     ipc::{InvokeBody, Request},
 };
 
+#[cfg(desktop)]
 const CHUNK_LIMIT: usize = 4 * 1024 * 1024;
+/// Largest video accepted from the phone camera, the gallery or a sync peer.
+pub(crate) const VIDEO_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 static NEXT_IMPORT: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(desktop)]
 #[derive(Default)]
 pub struct VideoImports(Mutex<HashMap<u64, PendingVideo>>);
+
+/// Video type from the first bytes of a file: MP4 (any ISO base media `ftyp`) or WebM.
+pub(crate) fn video_format(header: &[u8]) -> Option<(&'static str, &'static str)> {
+    Format::sniff(header).map(Format::asset_type)
+}
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -32,6 +42,17 @@ enum Format {
 }
 
 impl Format {
+    fn sniff(header: &[u8]) -> Option<Self> {
+        if header.get(4..8) == Some(b"ftyp") {
+            Some(Self::Mp4)
+        } else if header.starts_with(b"\x1a\x45\xdf\xa3") && header.windows(7).any(|word| word == b"\x42\x82\x84webm") {
+            Some(Self::Webm)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(desktop)]
     fn from_path(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
         if extension.eq_ignore_ascii_case("mp4") {
@@ -54,14 +75,7 @@ impl Format {
         let file = io_result(File::open(path))?;
         let mut header = Vec::with_capacity(4096);
         io_result(file.take(4096).read_to_end(&mut header))?;
-        let valid = match self {
-            Self::Mp4 => header.get(4..8) == Some(b"ftyp"),
-            Self::Webm => {
-                header.starts_with(b"\x1a\x45\xdf\xa3")
-                    && header.windows(7).any(|word| word == b"\x42\x82\x84webm")
-            }
-        };
-        if valid {
+        if Self::sniff(&header).is_some_and(|found| found.asset_type() == self.asset_type()) {
             Ok(())
         } else {
             Err("文件内容与视频格式不匹配".into())
@@ -104,6 +118,7 @@ impl PendingVideo {
         ))
     }
 
+    #[cfg(desktop)]
     fn append(&mut self, bytes: &[u8]) -> Result<()> {
         let size = bytes.len() as u64;
         if bytes.is_empty() || bytes.len() > CHUNK_LIMIT || size > self.size - self.written {
@@ -159,6 +174,32 @@ fn io_result<T>(result: io::Result<T>) -> Result<T> {
     result.map_err(|error| error.to_string())
 }
 
+/// Register a finished video file (camera recording or gallery copy) as an asset.
+/// The source is moved, not copied, and is gone afterwards whatever the outcome.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn adopt_video(database: &Database, source: &Path) -> Result<String> {
+    let result = (|| {
+        let size = fs::metadata(source).map_err(|_| "没有收到视频")?.len();
+        if size == 0 {
+            return Err("没有收到视频".into());
+        }
+        if size > VIDEO_LIMIT {
+            return Err("视频超过 2 GiB，请录制或选择较短的视频".into());
+        }
+        let mut header = Vec::with_capacity(4096);
+        io_result(io_result(File::open(source))?.take(4096).read_to_end(&mut header))?;
+        let format = Format::sniff(&header).ok_or("仅支持 MP4 和 WebM 视频")?;
+        let (_, mut video) = PendingVideo::create(database, format, size)?;
+        let _ = fs::remove_file(&video.path);
+        io_result(fs::rename(source, &video.path))?;
+        video.written = size;
+        video.save(database)
+    })();
+    let _ = fs::remove_file(source);
+    result
+}
+
+#[cfg(desktop)]
 #[tauri::command(async)]
 pub fn begin_video_import(
     database: State<Database>,
@@ -176,6 +217,7 @@ pub fn begin_video_import(
     Ok(id)
 }
 
+#[cfg(desktop)]
 #[tauri::command(async)]
 pub fn append_video_import(imports: State<VideoImports>, request: Request<'_>) -> Result<()> {
     let id = request
@@ -195,6 +237,7 @@ pub fn append_video_import(imports: State<VideoImports>, request: Request<'_>) -
     result
 }
 
+#[cfg(desktop)]
 #[tauri::command(async)]
 pub fn finish_video_import(
     database: State<Database>,
@@ -210,6 +253,7 @@ pub fn finish_video_import(
     video.save(&database)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn cancel_video_import(imports: State<VideoImports>, id: u64) -> Result<()> {
     imports
@@ -220,6 +264,7 @@ pub fn cancel_video_import(imports: State<VideoImports>, id: u64) -> Result<()> 
     Ok(())
 }
 
+#[cfg(desktop)]
 #[tauri::command(async)]
 pub fn copy_clipboard_video(
     database: State<Database>,

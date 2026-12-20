@@ -10,7 +10,7 @@ export type Devices = { id: string; name: string; listen: boolean; devices: Devi
 export type Summary = {
   device: string; device_name: string
   notes: { received: number; sent: number; conflicts: number }
-  assets: { received: number; sent: number; linked: number; failed: number; skipped: number }
+  assets: { received: number; sent: number; linked: number; failed: number; skipped: number; deferred?: number }
 }
 
 /** 前台自动同步的唯一状态源，手机端顶部状态条和数据管理页共用。 */
@@ -32,12 +32,64 @@ let hooks = {
 
 export function describe(s: Summary) {
   const parts = [`收到 ${s.notes.received} 页，发出 ${s.notes.sent} 页`]
-  const images = s.assets.received + s.assets.linked
-  if (images || s.assets.sent) parts.push(`图片收 ${images} 发 ${s.assets.sent}`)
+  const files = s.assets.received + s.assets.linked
+  if (files || s.assets.sent) parts.push(`附件收 ${files} 发 ${s.assets.sent}`)
   if (s.notes.conflicts) parts.push(`${s.notes.conflicts} 处冲突，请查找「手机冲突」核对`)
-  if (s.assets.failed) parts.push(`${s.assets.failed} 张图片校验失败，下次同步重试`)
-  if (s.assets.skipped) parts.push(`${s.assets.skipped} 张图片跳过`)
+  if (s.assets.failed) parts.push(`${s.assets.failed} 个附件校验失败，下次同步重试`)
+  if (s.assets.skipped) parts.push(`${s.assets.skipped} 个附件跳过`)
   return parts.join('，')
+}
+
+/** 用户点过「下载到本机」的电脑视频，按图谱记在本机；下载完成后移除。中断的下载在下次同步时续传。 */
+function requestKey(graph: number) { return `lf-video-requests-${graph}` }
+export function requestedVideos(graph: number): string[] {
+  try { return JSON.parse(localStorage.getItem(requestKey(graph)) ?? '[]') } catch { return [] }
+}
+function saveRequests(graph: number, list: string[]) {
+  try { localStorage.setItem(requestKey(graph), JSON.stringify(list)) } catch { /* 存储不可用时只影响续传 */ }
+}
+export function requestVideo(path: string) {
+  const graph = hooks.graph()
+  if (graph === undefined) return
+  const list = requestedVideos(graph)
+  if (!list.includes(path)) saveRequests(graph, [...list, path])
+  return syncNow()
+}
+export function videoArrived(path: string) {
+  const graph = hooks.graph()
+  if (graph === undefined) return
+  const list = requestedVideos(graph)
+  if (list.includes(path)) saveRequests(graph, list.filter(p => p !== path))
+}
+
+let meter: ReturnType<typeof setInterval> | undefined
+function watchProgress(name: string) {
+  clearInterval(meter)
+  meter = setInterval(async () => {
+    if (syncState.state !== 'syncing') return clearInterval(meter)
+    const [done, total] = await invoke<[number, number]>('lan_progress').catch(() => [0, 0])
+    if (total > 0 && syncState.state === 'syncing') {
+      const mb = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0)
+      syncState.message = `正在与「${name}」传输附件 ${Math.floor(done * 100 / total)}%（${mb(done)} / ${mb(total)} MB）`
+    }
+  }, 1000)
+}
+
+/** 记录一次成功同步；配对面板直接完成的同步也经由这里反映到状态条。 */
+export function recordSync(summary: Summary) {
+  failures = 0
+  syncState.state = 'ok'
+  syncState.device = summary.device_name
+  syncState.last = Date.now()
+  syncState.message = describe(summary)
+}
+
+/** 移除电脑后，状态条不再显示它的旧状态。 */
+export function forgetDevice(name: string) {
+  if (syncState.device !== name || syncState.state === 'syncing') return
+  syncState.state = 'none'
+  syncState.message = ''
+  syncState.device = ''
 }
 
 export function configureSync(next: typeof hooks) {
@@ -66,12 +118,11 @@ export async function syncNow(options: { deviceId?: string; rebind?: boolean; au
   syncState.state = 'syncing'
   syncState.device = target.name
   syncState.message = '正在与「' + target.name + '」同步…'
+  watchProgress(target.name)
   try {
-    const summary = await invoke<Summary>('lan_sync_device', { graphId, deviceId: target.id, rebind: !!options.rebind })
-    failures = 0
-    syncState.state = 'ok'
-    syncState.last = Date.now()
-    syncState.message = describe(summary)
+    const videos = requestedVideos(graphId)
+    const summary = await invoke<Summary>('lan_sync_device', { graphId, deviceId: target.id, rebind: !!options.rebind, videos })
+    recordSync({ ...summary, device_name: target.name })
     if (summary.notes.received || summary.notes.conflicts || summary.assets.received || summary.assets.linked) {
       hooks.changed(summary)
     }

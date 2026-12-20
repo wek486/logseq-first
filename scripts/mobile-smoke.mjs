@@ -16,7 +16,8 @@ function mockCommands() {
   window.NoteDocuments = {
     postMessage(action) {
       if (action === 'export' && !window.prepared) throw Error('未准备导出文件')
-      this.onmessage({ data: 'ok' })
+      const kind = { 'take-photo': 'image', 'pick-media': 'image', 'pick-image': 'image', 'record-video': 'video' }
+      this.onmessage({ data: kind[action] ?? 'ok' })
     },
   }
   window.__TAURI_INTERNALS__ = {
@@ -40,10 +41,13 @@ function mockCommands() {
           if (args.code !== 'test') throw Error('配对串无效')
           sessionStorage.paired = 1
           return summary
-        case 'lan_sync_device': window.synced = (window.synced || 0) + 1; return summary
+        case 'lan_sync_device': window.synced = (window.synced || 0) + 1; window.videos = args.videos; return summary
+        case 'lan_progress': return [0, 0]
         case 'set_device_auto': return
         case 'revoke_device': delete sessionStorage.paired; return
         case 'import_picked_image': return 'assets/0123456789ab.png'
+        case 'import_picked_video': return 'assets/abcdef012345.mp4'
+        case 'video_file': throw Error('视频不在本机')
         case 'read_asset': return new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer
         case 'get_or_create_journal':
           page.journal_day = args.day
@@ -95,13 +99,25 @@ try {
   await field.fill('子项')
   await tap('缩进')
   await tap('提级')
-  await tap('图片')
+  await tap('图片视频')
   await tap('相册')
   await p.waitForFunction(() => document.querySelector('textarea')?.value === '子项\n![](assets/0123456789ab.png)')
   await p.locator('.editing .note-image').waitFor()
+  await tap('图片视频')
+  await tap('录像')
+  await p.waitForFunction(() => /^子项\n!\[\]\(assets\/0123456789ab\.png\)\n\{\{video assets\/abcdef012345\.mp4\}\}\{width=560 align=center\} <!-- video added=\S+Z -->$/
+    .test(document.querySelector('textarea')?.value ?? ''))
+  await p.locator('.editing .note-video').waitFor()
   await tap('完成')
   await p.locator('.entry .body .note-image').first().waitFor()
   assert.equal(await p.locator('.entry .body').first().textContent(), '移动笔记')
+  // 视频显示在正文按钮之外，正文不露出视频标记；不在本机的视频可以请求下载。
+  assert.equal(await p.locator('.entry .body').nth(1).locator('span').first().textContent(), '子项')
+  assert.ok(!(await p.locator('.entry .body').nth(1).textContent()).includes('{{video'))
+  await p.locator('.entry .view > .videos .note-video').waitFor()
+  await tap('下载到本机')
+  await p.getByText('已加入下载，下次与电脑同步时传到本机').waitFor()
+  assert.deepEqual(await p.evaluate(() => JSON.parse(localStorage.getItem('lf-video-requests-1'))), ['assets/abcdef012345.mp4'])
   await p.locator('.entry .body').nth(1).tap()
   await tap('删除')
   await tap('确认删除')
@@ -152,12 +168,16 @@ try {
   await p.getByText(/配对串无效/).waitFor()
   await p.getByLabel('配对串').fill(' test ')
   await tap('配对并同步')
-  await p.getByText(/与「电脑 A」同步完成.*图片收 1.*1 处冲突/).waitFor()
+  await p.getByText(/与「电脑 A」同步完成.*附件收 1.*1 处冲突/).waitFor()
+  await p.locator('.sync-line', { hasText: '已与「电脑 A」同步' }).waitFor()
   await tap('立即同步')
   await p.waitForFunction(() => window.synced === 1)
+  // 当前是导入图谱，没有为它请求过视频；请求按图谱分开记录。
+  assert.deepEqual(await p.evaluate(() => window.videos), [])
   await tap('移除')
   await tap('确认移除')
   await p.getByText('还没有配对的电脑。').waitFor()
+  assert.equal(await p.locator('.sync-line').count(), 0)
   assert.ok(await p.locator('main').evaluate(e => e.scrollWidth === e.clientWidth))
   await p.locator('#graph').selectOption('1')
   await tap('切换')
@@ -202,7 +222,7 @@ try {
   assert.ok(await desktop.locator('img').evaluate(img => img.naturalWidth > 0))
   await desktop.evaluate(() => window.events['lan-synced']({ payload: { device: 'phone', device_name: '我的手机',
     notes: { received: 1, sent: 2, conflicts: 0 }, assets: { received: 0, sent: 3, linked: 0, failed: 0, skipped: 0 } } }))
-  await desktop.getByText(/与「我的手机」同步完成.*图片收 0 发 3/).waitFor()
+  await desktop.getByText(/与「我的手机」同步完成.*附件收 0 发 3/).waitFor()
   await start.click()
   await desktop.getByText('复制配对串').waitFor()
   await desktop.evaluate(() => window.events['lan-error']({ payload: '连接中断' }))

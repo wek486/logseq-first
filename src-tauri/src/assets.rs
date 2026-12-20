@@ -1,7 +1,6 @@
 #[cfg(desktop)]
 mod clipboard;
 pub(crate) mod sha256;
-#[cfg(desktop)]
 pub mod video;
 
 use crate::notes::Database;
@@ -196,6 +195,39 @@ pub fn import_picked_image(app: tauri::AppHandle, database: State<Database>, gra
     result
 }
 
+/// Absolute path of a content-addressed video, for playback over the asset protocol.
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub fn video_file(database: State<Database>, path: String) -> Result<String> {
+    let invalid = "视频路径无效";
+    let (stem, ext) = path.strip_prefix("assets/").and_then(|s| s.split_once('.')).ok_or(invalid)?;
+    if !matches!(stem.len(), 12 | 64)
+        || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !matches!(ext, "mp4" | "webm")
+    {
+        return Err(invalid.into());
+    }
+    let full = database.asset_root().join(&path);
+    if !full.is_file() {
+        return Err("视频不在本机".into());
+    }
+    Ok(full.to_string_lossy().into_owned())
+}
+
+/// The Android camera or gallery leaves one video in a private cache file. It is
+/// moved into the asset store, never copied, so a large recording needs no extra space.
+#[cfg(target_os = "android")]
+#[tauri::command(async)]
+pub fn import_picked_video(app: tauri::AppHandle, database: State<Database>, graph_id: i64) -> Result<String> {
+    use tauri::Manager;
+    let file = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("video-in.bin");
+    if database.current_id()? != graph_id {
+        let _ = fs::remove_file(&file);
+        return Err("当前图谱已切换".into());
+    }
+    video::adopt_video(&database, &file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +237,33 @@ mod tests {
             assert!(checked_asset_path(bad).is_err(), "{bad}");
         }
         assert!(checked_asset_path("assets/0123456789ab.png").is_ok());
+    }
+
+    #[test]
+    fn picked_videos_are_checked_moved_and_deduplicated() {
+        let root = std::env::temp_dir().join(format!("lf-video-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let database = Database::new(root.clone()).unwrap();
+            let source = root.join("video-in.bin");
+            // Not a video: refused, and the cache file is still removed.
+            fs::write(&source, b"plain text, not a video").unwrap();
+            assert!(video::adopt_video(&database, &source).is_err());
+            assert!(!source.exists());
+            fs::write(&source, b"").unwrap();
+            assert!(video::adopt_video(&database, &source).is_err());
+            // An MP4 is moved into the store under its content hash and registered once.
+            let mp4 = b"\0\0\0\x18ftypmp42\0\0\0\0isommp42 frames";
+            fs::write(&source, mp4).unwrap();
+            let path = video::adopt_video(&database, &source).unwrap();
+            assert!(path.starts_with("assets/") && path.ends_with(".mp4") && !source.exists());
+            assert_eq!(fs::read(root.join(&path)).unwrap(), mp4);
+            fs::write(&source, mp4).unwrap();
+            assert_eq!(video::adopt_video(&database, &source).unwrap(), path);
+            let rows = database.open().unwrap().query("SELECT mime FROM assets", &[], |r| r.text(0).unwrap()).unwrap();
+            assert_eq!(rows, ["video/mp4"]);
+        });
+        let _ = fs::remove_dir_all(&root);
+        result.unwrap();
     }
 }

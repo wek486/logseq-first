@@ -16,9 +16,11 @@
 //! computer -> F/C files the phone wanted, phone -> F/C files the computer wanted
 //! phone -> D done
 //! ```
+//! A want names a file by hash and the bytes the receiver already holds, so a
+//! file cut off by a lost connection continues from there.
 use super::{
     Database, Result, devices,
-    files::{self, Asset, AssetReport, Incoming},
+    files::{self, Asset, AssetReport, Incoming, Want},
     sync::{self, Report},
 };
 #[cfg(desktop)]
@@ -28,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     net::{Ipv4Addr, SocketAddrV4},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 use tauri::Manager;
@@ -222,7 +224,7 @@ struct Hello {
 #[serde(deny_unknown_fields)]
 struct AssetOffer {
     assets: Vec<Asset>,
-    want: Vec<String>,
+    want: Vec<Want>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -250,11 +252,49 @@ fn public_key(text: &str) -> Result<[u8; 32]> {
 /// The app and the tests provide the database the same way.
 pub(super) trait Host: Clone + Send + Sync + 'static {
     fn database(&self) -> &Database;
+    /// Attachment bytes moved so far in this session, out of `total`.
+    fn progress(&self, _done: u64, _total: u64) {}
 }
 impl Host for tauri::AppHandle {
     fn database(&self) -> &Database {
         self.state::<Database>().inner()
     }
+    fn progress(&self, done: u64, total: u64) {
+        MOVED[0].store(done, Ordering::Relaxed);
+        MOVED[1].store(total, Ordering::Relaxed);
+    }
+}
+
+/// Bytes moved and expected in the running session; the phone polls this while syncing.
+static MOVED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+#[tauri::command]
+pub fn lan_progress() -> (u64, u64) {
+    (MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed))
+}
+
+/// Byte count for one session's file transfers, reported at most every 4 MiB.
+struct Meter {
+    done: u64,
+    total: u64,
+    shown: u64,
+}
+impl Meter {
+    fn new(total: u64) -> Self {
+        Self { done: 0, total, shown: 0 }
+    }
+    fn add<H: Host>(&mut self, host: &H, bytes: u64) {
+        self.done += bytes;
+        if self.done >= self.total || self.done - self.shown >= 4 * 1024 * 1024 {
+            self.shown = self.done;
+            host.progress(self.done, self.total);
+        }
+    }
+}
+
+fn pending(want: &[Want], files: &[Asset]) -> u64 {
+    let files = files::by_sha(files);
+    want.iter().filter_map(|w| files.get(w.sha256.as_str()).map(|a| a.size.saturating_sub(w.offset))).sum()
 }
 impl Host for std::sync::Arc<Database> {
     fn database(&self) -> &Database {
@@ -278,18 +318,19 @@ async fn send_files<H: Host>(
     channel: &mut Channel,
     host: &H,
     graph: i64,
-    wanted: &[String],
+    wanted: &[Want],
     offered: &[Asset],
+    meter: &mut Meter,
 ) -> Result<usize> {
     if wanted.len() > offered.len() {
         return Err("附件请求无效".into());
     }
     let offered = files::by_sha(offered);
     let mut sent = 0;
-    for sha in wanted {
-        let opened = if offered.contains_key(sha.as_str()) {
-            let sha = sha.clone();
-            blocking(host, move |db| files::open(db, graph, &sha)).await
+    for want in wanted {
+        let opened = if offered.contains_key(want.sha256.as_str()) {
+            let (sha, offset) = (want.sha256.clone(), want.offset);
+            blocking(host, move |db| files::open(db, graph, &sha, offset)).await
         } else {
             Err("未提供".into())
         };
@@ -298,11 +339,12 @@ async fn send_files<H: Host>(
             continue;
         };
         channel.put(b'F', b"1").await?;
-        let mut remaining = asset.size;
+        let mut remaining = asset.size - want.offset;
         while remaining > 0 {
             let chunk = files::read_chunk(&mut file, remaining)?;
             remaining -= chunk.len() as u64;
             channel.put(b'C', &chunk).await?;
+            meter.add(host, chunk.len() as u64);
         }
         sent += 1;
     }
@@ -313,10 +355,11 @@ async fn receive_files<H: Host>(
     channel: &mut Channel,
     host: &H,
     graph: i64,
-    want: &[Asset],
+    want: &[(Asset, u64)],
     report: &mut AssetReport,
+    meter: &mut Meter,
 ) -> Result<()> {
-    for asset in want {
+    for (asset, offset) in want {
         let (tag, body) = channel.take(4096).await?;
         if tag != b'F' {
             return Err("同步协议错误，请确认两端版本一致".into());
@@ -325,13 +368,14 @@ async fn receive_files<H: Host>(
             report.skipped += 1;
             continue;
         }
-        let mut incoming = Incoming::begin(host.database(), asset)?;
+        let mut incoming = Incoming::begin(host.database(), asset, *offset)?;
         while incoming.remaining() > 0 {
             let (tag, chunk) = channel.take(files::CHUNK).await?;
             if tag != b'C' || chunk.is_empty() {
                 return Err("同步协议错误，请确认两端版本一致".into());
             }
             incoming.write(&chunk)?;
+            meter.add(host, chunk.len() as u64);
         }
         let host = host.clone();
         let committed = tauri::async_runtime::spawn_blocking(move || incoming.commit(host.database(), graph))
@@ -393,7 +437,16 @@ async fn discover(id: &str, port: u16) -> Option<SocketAddrV4> {
     .ok()?
 }
 
-pub(super) async fn sync_as_phone<H: Host>(host: &H, graph: i64, target: Target, rebind: bool) -> Result<Summary> {
+/// `videos` lists the computer's videos this phone should download; the phone's
+/// own files and all images travel without asking.
+pub(super) async fn sync_as_phone<H: Host>(
+    host: &H,
+    graph: i64,
+    target: Target,
+    rebind: bool,
+    videos: BTreeSet<String>,
+) -> Result<Summary> {
+    host.progress(0, 0);
     let me = blocking(host, devices::identity).await?;
     let my_graph = blocking(host, move |db| sync::graph_uid(db, graph)).await?;
     let (mut channel, record, address) = match &target {
@@ -476,7 +529,7 @@ pub(super) async fn sync_as_phone<H: Host>(host: &H, graph: i64, target: Target,
             }
         }
     }
-    let result = phone_session(host, &mut channel, graph, &pc.graph).await;
+    let result = phone_session(host, &mut channel, graph, &pc.graph, videos).await;
     let (id, a, graphs) = (device.clone(), address.clone(), (my_graph, pc.graph.clone(), graph_name));
     let outcome = result.as_ref().map(|_| ()).map_err(|e| e.clone());
     let _ = blocking(host, move |db| {
@@ -498,6 +551,7 @@ async fn phone_session<H: Host>(
     channel: &mut Channel,
     graph: i64,
     peer: &str,
+    videos: BTreeSet<String>,
 ) -> Result<(Report, AssetReport)> {
     let mut force = BTreeSet::new();
     let mut rounds = 0;
@@ -530,14 +584,16 @@ async fn phone_session<H: Host>(
     let mine = blocking(host, move |db| files::manifest(db, graph)).await?;
     channel.put_json(b'M', &mine).await?;
     let theirs: AssetOffer = channel.take_json(b'M', LIMIT).await?;
-    let list = theirs.assets;
-    let plan = blocking(host, move |db| files::plan(db, graph, &list)).await?;
+    let list = theirs.assets.clone();
+    let plan = blocking(host, move |db| files::plan(db, graph, &list, Some(&videos))).await?;
     assets.linked = plan.linked;
     assets.skipped = plan.skipped;
-    let want: Vec<String> = plan.want.iter().map(|a| a.sha256.clone()).collect();
+    assets.deferred = plan.deferred;
+    let want = plan.request();
     channel.put_json(b'W', &want).await?;
-    receive_files(channel, host, graph, &plan.want, &mut assets).await?;
-    assets.sent = send_files(channel, host, graph, &theirs.want, &mine).await?;
+    let mut meter = Meter::new(pending(&want, &theirs.assets) + pending(&theirs.want, &mine));
+    receive_files(channel, host, graph, &plan.want, &mut assets, &mut meter).await?;
+    assets.sent = send_files(channel, host, graph, &theirs.want, &mine, &mut meter).await?;
     channel.put(b'D', b"").await?;
     Ok((report, assets))
 }
@@ -546,13 +602,21 @@ async fn phone_session<H: Host>(
 pub async fn lan_pair(app: tauri::AppHandle, graph_id: i64, code: String) -> Result<Summary> {
     parse(&code)?;
     let _busy = Busy::take()?;
-    sync_as_phone(&app, graph_id, Target::Code(code), true).await
+    sync_as_phone(&app, graph_id, Target::Code(code), true, BTreeSet::new()).await
 }
 
+/// `videos`: paths of the computer's videos the user asked to download to this phone.
 #[tauri::command]
-pub async fn lan_sync_device(app: tauri::AppHandle, graph_id: i64, device_id: String, rebind: bool) -> Result<Summary> {
+pub async fn lan_sync_device(
+    app: tauri::AppHandle,
+    graph_id: i64,
+    device_id: String,
+    rebind: bool,
+    videos: Option<Vec<String>>,
+) -> Result<Summary> {
     let _busy = Busy::take()?;
-    sync_as_phone(&app, graph_id, Target::Device(device_id), rebind).await
+    let videos = videos.unwrap_or_default().into_iter().take(10_000).collect();
+    sync_as_phone(&app, graph_id, Target::Device(device_id), rebind, videos).await
 }
 
 // ---- computer side ---------------------------------------------------------------
@@ -685,15 +749,17 @@ async fn computer_session<H: Host>(host: &H, channel: &mut Channel, graph: i64) 
     }
     let mut assets = AssetReport::default();
     let phone_list: Vec<Asset> = channel.take_json(b'M', LIMIT).await?;
-    let plan = blocking(host, move |db| files::plan(db, graph, &phone_list)).await?;
+    let list = phone_list.clone();
+    let plan = blocking(host, move |db| files::plan(db, graph, &list, None)).await?;
     assets.linked = plan.linked;
     assets.skipped = plan.skipped;
     let mine = blocking(host, move |db| files::manifest(db, graph)).await?;
-    let want: Vec<String> = plan.want.iter().map(|a| a.sha256.clone()).collect();
-    channel.put_json(b'M', &AssetOffer { assets: mine.clone(), want }).await?;
-    let phone_wants: Vec<String> = channel.take_json(b'W', LIMIT).await?;
-    assets.sent = send_files(channel, host, graph, &phone_wants, &mine).await?;
-    receive_files(channel, host, graph, &plan.want, &mut assets).await?;
+    let want = plan.request();
+    channel.put_json(b'M', &AssetOffer { assets: mine.clone(), want: want.clone() }).await?;
+    let phone_wants: Vec<Want> = channel.take_json(b'W', LIMIT).await?;
+    let mut meter = Meter::new(pending(&phone_wants, &mine) + pending(&want, &phone_list));
+    assets.sent = send_files(channel, host, graph, &phone_wants, &mine, &mut meter).await?;
+    receive_files(channel, host, graph, &plan.want, &mut assets, &mut meter).await?;
     let (tag, _) = channel.take(4096).await?;
     if tag != b'D' {
         return Err("同步协议错误".into());
@@ -847,7 +913,8 @@ mod server {
                     let result = tokio::select! {
                         biased;
                         _ = &mut stopped => return Ok(()),
-                        r = timeout(Duration::from_secs(1800), session) => r.unwrap_or_else(|_| Err(TIMEOUT.into())),
+                        // Large videos can take a while; a stalled peer still times out per record.
+                        r = timeout(Duration::from_secs(6 * 3600), session) => r.unwrap_or_else(|_| Err(TIMEOUT.into())),
                     };
                     match result {
                         Ok(Some(summary)) => { let _ = app.emit("lan-synced", summary); }
@@ -1003,6 +1070,20 @@ mod tests {
         db.open().unwrap().query("SELECT content FROM blocks ORDER BY content", &[], |r| r.text(0).unwrap()).unwrap()
     }
 
+    /// A small MP4 recorded on this device, referenced from a video block.
+    fn video(db: &Database, page: &str, tag: &[u8]) -> String {
+        let bytes: Vec<u8> = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom".iter().chain(tag).copied().collect();
+        let source = db.asset_root().join(format!("recording-{}.bin", tag.len()));
+        fs::write(&source, bytes).unwrap();
+        let path = crate::assets::video::adopt_video(db, &source).unwrap();
+        assert!(path.ends_with(".mp4") && !source.exists());
+        let conn = db.open().unwrap();
+        let page = super::super::find_or_create_page(&conn, page).unwrap().id;
+        let block = super::super::insert_block(&conn, page, None, None).unwrap();
+        super::super::save_block(&conn, block.id, &format!("{{{{video {path}}}}}{{width=560 align=center}}"), false, None).unwrap();
+        path
+    }
+
     /// Bind a new port and point the phone's saved computer address at it.
     async fn moved(phone: &Database) -> TcpListener {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1035,7 +1116,7 @@ mod tests {
         // A wrong code is rejected before any note data is exchanged.
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, Some(ticket.clone())),
-            sync_as_phone(&t.phone, 1, Target::Code(wrong), true)
+            sync_as_phone(&t.phone, 1, Target::Code(wrong), true, BTreeSet::new())
         );
         assert!(server.is_err() && client.is_err());
 
@@ -1043,7 +1124,7 @@ mod tests {
         let right = format!("lsf2:{}:{}", listener.local_addr().unwrap(), URL_SAFE_NO_PAD.encode(key));
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, Some(ticket.clone())),
-            sync_as_phone(&t.phone, 1, Target::Code(right.clone()), true)
+            sync_as_phone(&t.phone, 1, Target::Code(right.clone()), true, BTreeSet::new())
         );
         let summary = client.unwrap();
         server.unwrap().unwrap();
@@ -1060,7 +1141,7 @@ mod tests {
         let listener = moved(&t.phone).await;
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, None),
-            sync_as_phone(&t.phone, 1, Target::Device(computer.id.clone()), false)
+            sync_as_phone(&t.phone, 1, Target::Device(computer.id.clone()), false, BTreeSet::new())
         );
         let summary = client.unwrap();
         server.unwrap().unwrap();
@@ -1073,7 +1154,7 @@ mod tests {
         let listener = moved(&t.phone).await;
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, None),
-            sync_as_phone(&t.phone, 1, Target::Device(computer.id.clone()), false)
+            sync_as_phone(&t.phone, 1, Target::Device(computer.id.clone()), false, BTreeSet::new())
         );
         assert!(client.unwrap_err().starts_with(GRAPH_MISMATCH));
         assert!(server.unwrap().is_none());
@@ -1085,7 +1166,7 @@ mod tests {
         let listener = moved(&t.phone).await;
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, None),
-            sync_as_phone(&t.phone, 1, Target::Device(computer.id.clone()), false)
+            sync_as_phone(&t.phone, 1, Target::Device(computer.id.clone()), false, BTreeSet::new())
         );
         assert!(server.is_err());
         assert_eq!(client.unwrap_err(), REVOKED);
@@ -1094,7 +1175,7 @@ mod tests {
         let used = format!("lsf2:{}:{}", listener.local_addr().unwrap(), URL_SAFE_NO_PAD.encode(key));
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, None),
-            sync_as_phone(&t.phone, 1, Target::Code(used), true)
+            sync_as_phone(&t.phone, 1, Target::Code(used), true, BTreeSet::new())
         );
         assert!(server.is_err() && client.is_err());
     }
@@ -1136,22 +1217,61 @@ mod tests {
             let mut authenticated = false;
             serve_session(&t.pc, stream, Some(ticket.clone()), true, || {}, &mut authenticated, addr.port()).await
         };
-        let (_, server, client) = tokio::join!(cut, server, sync_as_phone(&t.phone, 1, Target::Code(code), true));
+        let (_, server, client) = tokio::join!(cut, server, sync_as_phone(&t.phone, 1, Target::Code(code), true, BTreeSet::new()));
         assert!(server.is_err());
         assert!(client.is_err());
         assert!(!t.phone.asset_root().join(&path).exists());
+        // The bytes that arrived are kept, and the next sync asks only for the rest.
+        let offered = files::manifest(&t.pc, 1).unwrap();
+        let plan = files::plan(&t.phone, 1, &offered, None).unwrap();
+        let held = plan.want[0].1;
+        assert!(held > 0 && held < big.len() as u64, "partial file kept: {held}");
         // Notes were committed before attachments, so the retry is an ordinary trusted sync.
         let computer = super::devices::trusted(&t.phone).unwrap().pop().unwrap();
         let listener = moved(&t.phone).await;
         let (server, client) = tokio::join!(
             serve_once(t.pc.clone(), listener, None),
-            sync_as_phone(&t.phone, 1, Target::Device(computer.id), false)
+            sync_as_phone(&t.phone, 1, Target::Device(computer.id), false, BTreeSet::new())
         );
         server.unwrap();
         assert_eq!(client.unwrap().assets.received, 1);
         assert_eq!(fs::read(t.phone.asset_root().join(&path)).unwrap(), big);
         let leftovers = fs::read_dir(t.phone.asset_root().join("assets")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[tokio::test]
+    async fn phone_videos_upload_and_computer_videos_download_on_request() {
+        let t = setup();
+        let recorded = video(&t.phone, "手机录像", b"from the phone camera");
+        let course = video(&t.pc, "电脑课程", b"a long course video on the computer");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = [9; 32];
+        let ticket = Ticket { key, graph: 1, deadline: Instant::now() + Duration::from_secs(30) };
+        let code = format!("lsf2:{addr}:{}", URL_SAFE_NO_PAD.encode(key));
+        let (server, client) = tokio::join!(
+            serve_once(t.pc.clone(), listener, Some(ticket)),
+            sync_as_phone(&t.phone, 1, Target::Code(code), true, BTreeSet::new())
+        );
+        // The phone's recording reaches the computer; the computer's video waits.
+        assert_eq!(server.unwrap().unwrap().assets.received, 1);
+        let first = client.unwrap();
+        assert_eq!((first.assets.sent, first.assets.received, first.assets.deferred), (1, 0, 1));
+        assert!(t.pc.asset_root().join(&recorded).exists());
+        assert!(!t.phone.asset_root().join(&course).exists());
+        // Asked for by path, it downloads on the next sync and is registered.
+        let computer = super::devices::trusted(&t.phone).unwrap().pop().unwrap();
+        let listener = moved(&t.phone).await;
+        let (server, client) = tokio::join!(
+            serve_once(t.pc.clone(), listener, None),
+            sync_as_phone(&t.phone, 1, Target::Device(computer.id), false, BTreeSet::from([course.clone()]))
+        );
+        server.unwrap();
+        let second = client.unwrap();
+        assert_eq!((second.assets.received, second.assets.deferred), (1, 0));
+        assert_eq!(fs::read(t.phone.asset_root().join(&course)).unwrap(), fs::read(t.pc.asset_root().join(&course)).unwrap());
+        assert!(files::manifest(&t.phone, 1).unwrap().iter().any(|a| a.path == course));
     }
 
     /// Rebinds the fixed emulator port between rounds even while the previous
@@ -1187,6 +1307,20 @@ mod tests {
         // A real 96x64 teal PNG so the phone preview can be checked by eye.
         const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x60\x00\x00\x00\x40\x08\x02\x00\x00\x00\x6a\x56\xe5\x59\x00\x00\x00\x67\x49\x44\x41\x54\x78\xda\xed\xd0\x31\x0d\x00\x00\x08\x03\xb0\xa9\x45\x02\xfa\xe7\x80\x9b\xa3\x49\x15\x34\xd9\xe1\xa2\x40\x90\x20\x41\x82\x04\x09\x12\x24\x08\x41\x82\x04\x09\x12\x24\x48\x90\x20\x04\x09\x12\x24\x48\x90\x20\x41\x82\x10\x24\x48\x90\x20\x41\x82\x04\x09\x12\x84\x20\x41\x82\x04\x09\x12\x24\x48\x10\x82\x04\x09\x12\x24\x48\x90\x20\x41\x08\x12\x24\x48\x90\x20\x41\x82\x04\x09\x42\x90\x20\x41\x82\xfe\x29\x62\x6a\xa1\x2d\x93\x0f\xb6\xbf\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
         image(&desktop, "电脑端同步验证", PNG);
+        // Optional real MP4 for the on-demand download round. A trailing `free` box
+        // keeps it playable while giving it a hash the phone does not have yet.
+        let desktop_video = std::env::var("LF_EMULATOR_DESKTOP_VIDEO").ok().map(|source| {
+            let mut bytes = fs::read(source).unwrap();
+            bytes.extend_from_slice(b"\0\0\0\x10freedesktop-copy");
+            let staged = desktop.asset_root().join("desktop-video.bin");
+            fs::write(&staged, bytes).unwrap();
+            let path = crate::assets::video::adopt_video(&desktop, &staged).unwrap();
+            let conn = desktop.open().unwrap();
+            let page = super::super::find_or_create_page(&conn, "电脑端视频验证").unwrap().id;
+            let block = super::super::insert_block(&conn, page, None, None).unwrap();
+            super::super::save_block(&conn, block.id, &format!("{{{{video {path}}}}}{{width=560 align=center}}"), false, None).unwrap();
+            path
+        });
         let listener = rebind(19086);
         let mut key = [0; 32];
         getrandom::fill(&mut key).unwrap();
@@ -1210,9 +1344,15 @@ mod tests {
             .query("SELECT 1 FROM blocks WHERE instr(content,'移动端重启验证') > 0", &[], |_| ())
             .unwrap();
         assert!(!matches.is_empty(), "未收到移动端重启验证测试块");
-        assert_eq!(summary.assets.sent, 1, "电脑图片未传到模拟器");
+        assert_eq!(summary.assets.sent, 1, "电脑图片未传到模拟器，或电脑视频未经请求就被下载");
         if std::env::var("LF_EMULATOR_PHONE_IMAGE").as_deref() == Ok("1") {
             assert!(summary.assets.received >= 1, "未收到手机图片");
+        }
+        if std::env::var("LF_EMULATOR_PHONE_VIDEO").as_deref() == Ok("1") {
+            let videos = desktop.open().unwrap().query("SELECT rel_path FROM assets WHERE mime='video/mp4'", &[], |r| r.text(0).unwrap()).unwrap();
+            let received: Vec<_> = videos.iter().filter(|p| Some(*p) != desktop_video.as_ref()).collect();
+            assert!(!received.is_empty(), "未收到手机录像");
+            eprintln!("phone video on desktop: {received:?}");
         }
         // Second round without a code: the phone reconnects with its stored key.
         desktop.open().unwrap().batch(
@@ -1226,7 +1366,9 @@ mod tests {
             .unwrap()
             .unwrap();
         eprintln!("trusted sync: {summary:?}");
-        assert!(summary.notes.sent >= 1 && summary.assets.sent == 0, "增量回连未传回电脑新增内容");
+        // With a desktop video, this round is the one the phone's 下载到本机 tap starts.
+        let expected = usize::from(desktop_video.is_some());
+        assert!(summary.notes.sent >= 1 && summary.assets.sent == expected, "增量回连结果不符：{summary:?}");
         // Third round after revocation: the handshake is refused.
         let id = super::devices::trusted(&desktop).unwrap().pop().unwrap().id;
         desktop.registry().unwrap().execute("DELETE FROM trusted_devices WHERE id=?1", &[crate::sqlite::Value::Text(&id)]).unwrap();

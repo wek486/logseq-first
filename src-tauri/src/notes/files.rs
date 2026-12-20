@@ -1,23 +1,27 @@
 //! Attachment exchange for LAN sync.
 //!
-//! Each side lists the images its live pages reference. A receiver fetches only
-//! content it does not have, writes it to a private temporary file, verifies size,
-//! SHA-256 and image type, and only then moves it into place and registers it.
-//! An existing file is never overwritten. Files that finished before an
-//! interruption stay; the next sync only asks for what is still missing.
+//! Each side lists the images and videos its live pages reference. A receiver
+//! fetches only content it does not have, writes it to a private temporary file,
+//! verifies size, SHA-256 and file type, and only then moves it into place and
+//! registers it. An existing file is never overwritten. Files that finished before
+//! an interruption stay, and a file cut off midway continues from where it stopped.
+//! The phone fetches a computer's videos only when asked to, since course videos
+//! can be large; everything else, the phone's own recordings included, is automatic.
 use super::*;
-use crate::assets::{image_format, sha256::hex_digest_reader};
+use crate::assets::{image_format, sha256::hex_digest_reader, video::{VIDEO_LIMIT, video_format}};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
 };
 
 pub(super) const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 pub(super) const CHUNK: usize = 1024 * 1024;
 const MANIFEST_LIMIT: usize = 100_000;
-const EXTENSIONS: [&str; 5] = ["png", "jpg", "gif", "webp", "bmp"];
+const IMAGES: [&str; 5] = ["png", "jpg", "gif", "webp", "bmp"];
+const VIDEOS: [&str; 2] = ["mp4", "webm"];
+const PART: (&str, &str) = (".sync-", ".part");
 
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"assets/(?:[0-9a-f]{64}|[0-9a-f]{12})\.[A-Za-z0-9]{1,8}").expect("valid asset regex")
@@ -40,13 +44,32 @@ pub struct AssetReport {
     pub failed: usize,
     /// Invalid entries, name clashes or files the peer could not provide.
     pub skipped: usize,
+    /// Videos on the peer that this phone was not asked to download.
+    #[serde(default)]
+    pub deferred: usize,
+}
+
+/// One requested file and how many bytes of it the receiver already holds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Want {
+    pub sha256: String,
+    pub offset: u64,
 }
 
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| e.to_string())
 }
 
-/// Only content-addressed image names produced by this app are accepted.
+fn extension(path: &str) -> &str {
+    path.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+pub(super) fn is_video(a: &Asset) -> bool {
+    VIDEOS.contains(&extension(&a.path))
+}
+
+/// Only content-addressed image and video names produced by this app are accepted.
 pub(super) fn valid(a: &Asset) -> bool {
     let Some((stem, ext)) = a.path.strip_prefix("assets/").and_then(|s| s.split_once('.')) else {
         return false;
@@ -57,8 +80,11 @@ pub(super) fn valid(a: &Asset) -> bool {
         && matches!(stem.len(), 12 | 64)
         && lower_hex(stem)
         && a.sha256.starts_with(stem)
-        && EXTENSIONS.contains(&ext)
-        && (1..=FILE_LIMIT).contains(&a.size)
+        && if VIDEOS.contains(&ext) {
+            (1..=VIDEO_LIMIT).contains(&a.size)
+        } else {
+            IMAGES.contains(&ext) && (1..=FILE_LIMIT).contains(&a.size)
+        }
 }
 
 fn matches(path: &Path, a: &Asset) -> Result<bool> {
@@ -73,10 +99,13 @@ fn matches(path: &Path, a: &Asset) -> Result<bool> {
 }
 
 fn sniff(path: &Path, a: &Asset) -> Result<&'static str> {
-    let mut head = [0u8; 16];
-    let mut file = io(fs::File::open(path))?;
-    let n = io(file.read(&mut head))?;
-    let (ext, mime) = image_format(&head[..n])?;
+    let mut head = Vec::with_capacity(4096);
+    io(io(fs::File::open(path))?.take(4096).read_to_end(&mut head))?;
+    let (ext, mime) = if is_video(a) {
+        video_format(&head).ok_or("视频格式无法识别")?
+    } else {
+        image_format(&head)?
+    };
     if !a.path.ends_with(&format!(".{ext}")) {
         return Err("附件类型与文件名不符".into());
     }
@@ -87,7 +116,7 @@ fn graph_db(database: &Database, graph: i64) -> Result<Db> {
     Db::open(&backup::checked_path(database, graph)?)
 }
 
-/// Images referenced by live pages of the graph that this device can provide.
+/// Images and videos referenced by live pages of the graph that this device can provide.
 pub(super) fn manifest(database: &Database, graph: i64) -> Result<Vec<Asset>> {
     let db = graph_db(database, graph)?;
     let mut referenced = BTreeSet::new();
@@ -135,18 +164,61 @@ fn register(db: &Db, a: &Asset, mime: &str) -> Result<()> {
 }
 
 pub(super) struct Plan {
-    pub want: Vec<Asset>,
+    /// Files to fetch, each with the bytes already held from an interrupted sync.
+    pub want: Vec<(Asset, u64)>,
     pub linked: usize,
     pub skipped: usize,
+    pub deferred: usize,
 }
 
-/// Decide what to fetch from the peer's manifest.
-pub(super) fn plan(database: &Database, graph: i64, remote: &[Asset]) -> Result<Plan> {
+impl Plan {
+    pub fn request(&self) -> Vec<Want> {
+        self.want.iter().map(|(a, offset)| Want { sha256: a.sha256.clone(), offset: *offset }).collect()
+    }
+}
+
+fn part(database: &Database, sha256: &str) -> PathBuf {
+    database.asset_root().join("assets").join(format!("{}{sha256}{}", PART.0, PART.1))
+}
+
+/// Bytes already received for this file, or 0 after discarding an unusable remainder.
+fn held(database: &Database, a: &Asset) -> u64 {
+    let path = part(database, &a.sha256);
+    match fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() < a.size => m.len(),
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+            0
+        }
+        Err(_) => 0,
+    }
+}
+
+/// Partial downloads that this sync no longer asks for are removed.
+fn sweep(database: &Database, keep: &BTreeSet<&str>) {
+    let Ok(entries) = fs::read_dir(database.asset_root().join("assets")) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(sha) = name.to_str().and_then(|n| n.strip_prefix(PART.0)?.strip_suffix(PART.1)) else { continue };
+        if !keep.contains(sha) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Decide what to fetch from the peer's manifest. With `videos` set, only the
+/// listed video paths are fetched; without it, every missing file is.
+pub(super) fn plan(
+    database: &Database,
+    graph: i64,
+    remote: &[Asset],
+    videos: Option<&BTreeSet<String>>,
+) -> Result<Plan> {
     if remote.len() > MANIFEST_LIMIT {
         return Err("附件清单过大".into());
     }
     let db = graph_db(database, graph)?;
-    let mut plan = Plan { want: vec![], linked: 0, skipped: 0 };
+    let mut plan = Plan { want: vec![], linked: 0, skipped: 0, deferred: 0 };
     let mut seen = BTreeSet::new();
     for a in remote {
         if !valid(a) || !seen.insert(a.sha256.clone()) {
@@ -169,7 +241,7 @@ pub(super) fn plan(database: &Database, graph: i64, remote: &[Asset]) -> Result<
             match fs::metadata(&live) {
                 Ok(m) if m.is_file() && m.len() == a.size => {}
                 Ok(_) => plan.skipped += 1,
-                Err(_) => plan.want.push(a.clone()),
+                Err(_) => plan.want.push((a.clone(), 0)),
             }
             continue;
         }
@@ -186,13 +258,21 @@ pub(super) fn plan(database: &Database, graph: i64, remote: &[Asset]) -> Result<
             plan.skipped += 1;
             continue;
         }
-        plan.want.push(a.clone());
+        if is_video(a) && videos.is_some_and(|asked| !asked.contains(&a.path)) {
+            plan.deferred += 1;
+            continue;
+        }
+        plan.want.push((a.clone(), 0));
     }
+    for (a, offset) in &mut plan.want {
+        *offset = held(database, a);
+    }
+    sweep(database, &plan.want.iter().map(|(a, _)| a.sha256.as_str()).collect());
     Ok(plan)
 }
 
-/// Open a registered, verified file for sending.
-pub(super) fn open(database: &Database, graph: i64, sha256: &str) -> Result<(Asset, fs::File)> {
+/// Open a registered, verified file for sending, positioned at `offset`.
+pub(super) fn open(database: &Database, graph: i64, sha256: &str, offset: u64) -> Result<(Asset, fs::File)> {
     let db = graph_db(database, graph)?;
     let (path, size) = db
         .query("SELECT rel_path,size_bytes FROM assets WHERE sha256=?1", &[Text(sha256)], |r| {
@@ -202,10 +282,12 @@ pub(super) fn open(database: &Database, graph: i64, sha256: &str) -> Result<(Ass
         .ok_or("附件不存在")?;
     let a = Asset { path, sha256: sha256.to_string(), size: size.max(0) as u64 };
     let live = database.asset_root().join(&a.path);
-    if !valid(&a) || !matches(&live, &a)? {
+    if !valid(&a) || offset >= a.size || !matches(&live, &a)? {
         return Err("本机附件已损坏或缺失".into());
     }
-    Ok((a, io(fs::File::open(live))?))
+    let mut file = io(fs::File::open(live))?;
+    io(file.seek(SeekFrom::Start(offset)))?;
+    Ok((a, file))
 }
 
 pub(super) struct Incoming {
@@ -216,13 +298,21 @@ pub(super) struct Incoming {
 }
 
 impl Incoming {
-    pub fn begin(database: &Database, a: &Asset) -> Result<Self> {
-        let dir = database.asset_root().join("assets");
-        io(fs::create_dir_all(&dir))?;
-        let tmp = dir.join(format!(".sync-{}.part", a.sha256));
-        let _ = fs::remove_file(&tmp);
-        let file = io(fs::OpenOptions::new().write(true).create_new(true).open(&tmp))?;
-        Ok(Self { asset: a.clone(), tmp, file: Some(file), written: 0 })
+    /// Continue the partial file at `offset` bytes, or start a new one at 0.
+    pub fn begin(database: &Database, a: &Asset, offset: u64) -> Result<Self> {
+        io(fs::create_dir_all(database.asset_root().join("assets")))?;
+        let tmp = part(database, &a.sha256);
+        let file = if offset == 0 {
+            let _ = fs::remove_file(&tmp);
+            io(fs::OpenOptions::new().write(true).create_new(true).open(&tmp))?
+        } else {
+            let file = io(fs::OpenOptions::new().append(true).open(&tmp))?;
+            if io(file.metadata())?.len() != offset || offset >= a.size {
+                return Err("续传位置不符".into());
+            }
+            file
+        };
+        Ok(Self { asset: a.clone(), tmp, file: Some(file), written: offset })
     }
 
     pub fn remaining(&self) -> u64 {
@@ -262,9 +352,13 @@ impl Incoming {
 }
 
 impl Drop for Incoming {
+    /// A file cut off midway stays for the next sync to continue. A complete file
+    /// that failed verification is discarded.
     fn drop(&mut self) {
         drop(self.file.take());
-        let _ = fs::remove_file(&self.tmp);
+        if self.written >= self.asset.size {
+            let _ = fs::remove_file(&self.tmp);
+        }
     }
 }
 
@@ -307,20 +401,20 @@ mod tests {
             // Second graph on the same device: same bytes are linked, not transferred.
             let other = graphs::create_initialized(&db, "第二", None, |_| Ok(()))?;
             graphs::switch_graph(&db, other)?;
-            let p = plan(&db, other, &list)?;
+            let p = plan(&db, other, &list, None)?;
             assert_eq!((p.want.len(), p.linked), (0, 1));
             // A clashing local file is not replaced, and invalid names are refused.
             let mut fake = list[0].clone();
             fake.sha256 = format!("{}{}", &fake.sha256[..12], "0".repeat(52));
             let mut bad = list[0].clone();
             bad.path = "assets/../x.png".into();
-            let p = plan(&db, other, &[fake.clone(), bad])?;
+            let p = plan(&db, other, &[fake.clone(), bad], None)?;
             assert_eq!((p.want.len(), p.skipped), (0, 2));
             // A corrupt download is discarded and leaves no file behind.
             let mut missing = list[0].clone();
             missing.path = format!("assets/{}.png", "a".repeat(12));
             missing.sha256 = format!("{}{}", "a".repeat(12), "b".repeat(52));
-            let mut incoming = Incoming::begin(&db, &missing)?;
+            let mut incoming = Incoming::begin(&db, &missing, 0)?;
             incoming.write(&PNG[..missing.size.min(PNG.len() as u64) as usize])?;
             assert!(incoming.commit(&db, other).is_err());
             assert!(!db.asset_root().join(&missing.path).exists());

@@ -7,7 +7,8 @@ import MobileReview from './MobileReview.vue'
 import MobileSearch from './MobileSearch.vue'
 import MobileData from './MobileData.vue'
 import MobileImage from './MobileImage.vue'
-import { imagePaths, withoutImages, forgetMissingImages } from './images'
+import MobileVideo from './MobileVideo.vue'
+import { imagePaths, videoPaths, videoMarkup, withoutMedia, forgetMissingImages } from './images'
 import { native } from './native'
 import { configureSync, schedule, pause, syncNow, syncState } from './sync'
 import './mobile.css'
@@ -126,16 +127,21 @@ function cursorAt() {
   const el = editor.value
   return el ? el.selectionEnd ?? draft.value.length : draft.value.length
 }
-function insertImage(action: 'pick-image' | 'take-photo') {
+/** 拍照、录像或从相册选一张图片或一段视频，插到光标处。视频用和电脑端相同的视频块写法。 */
+function insertMedia(action: 'take-photo' | 'record-video' | 'pick-media') {
   picking.value = false
   const at = cursorAt()
   return run(async () => {
-    if (await native(action) === 'cancel') return
-    const path = await invoke<string>('import_picked_image', { graphId: graph.value })
+    const kind = await native(action)
+    if (kind === 'cancel') return
+    if (kind === 'video') notice.value = '正在保存视频…'
+    const markup = kind === 'video'
+      ? videoMarkup(await invoke<string>('import_picked_video', { graphId: graph.value }).finally(() => { notice.value = '' }))
+      : `![](${await invoke<string>('import_picked_image', { graphId: graph.value })})`
     const before = draft.value.slice(0, at)
     const after = draft.value.slice(at)
-    const markup = (before && !before.endsWith('\n') ? '\n' : '') + `![](${path})` + (after && !after.startsWith('\n') ? '\n' : '')
-    draft.value = before + markup + after
+    const inserted = (before && !before.endsWith('\n') ? '\n' : '') + markup + (after && !after.startsWith('\n') ? '\n' : '')
+    draft.value = before + inserted + after
     await nextTick()
     input()
     await flush()
@@ -335,7 +341,7 @@ function syncTap() {
 }
 const syncLabel = computed(() => {
   const s = syncState
-  if (s.state === 'syncing') return '同步中…'
+  if (s.state === 'syncing') return s.message || '同步中…'
   if (s.state === 'paused') return '自动同步已暂停：图谱不一致，点按处理'
   if (s.state === 'offline') return '「' + s.device + '」暂不在线，稍后自动重试 · 点按立即同步'
   if (s.state === 'error') return '同步失败，点按重试 · ' + s.message
@@ -396,13 +402,22 @@ onUnmounted(() => {
             <div v-if="imagePaths(draft).length" class="images">
               <MobileImage v-for="path in imagePaths(draft)" :key="path" :path="path" :version="imageVersion" />
             </div>
+            <div v-if="videoPaths(draft).length" class="videos">
+              <MobileVideo v-for="path in videoPaths(draft)" :key="path" :path="path" :version="imageVersion" :graph="graph" />
+            </div>
           </div>
-          <button v-else class="body" @click="run(() => edit(b))">
-            <span v-if="withoutImages(b.content) || !imagePaths(b.content).length">{{ withoutImages(b.content) || '开始输入…' }}</span>
-            <span v-if="imagePaths(b.content).length" class="images">
-              <MobileImage v-for="path in imagePaths(b.content)" :key="path" :path="path" :version="imageVersion" />
-            </span>
-          </button>
+          <div v-else class="view">
+            <button class="body" @click="run(() => edit(b))">
+              <span v-if="withoutMedia(b.content) || !(imagePaths(b.content).length || videoPaths(b.content).length)">{{ withoutMedia(b.content) || '开始输入…' }}</span>
+              <span v-if="imagePaths(b.content).length" class="images">
+                <MobileImage v-for="path in imagePaths(b.content)" :key="path" :path="path" :version="imageVersion" />
+              </span>
+            </button>
+            <!-- 视频控件不能放在按钮里，否则点播放会进入编辑。 -->
+            <div v-if="videoPaths(b.content).length" class="videos">
+              <MobileVideo v-for="path in videoPaths(b.content)" :key="path" :path="path" :version="imageVersion" :graph="graph" />
+            </div>
+          </div>
         </div>
       </template>
       <MobileSearch v-else-if="tab===1" v-model="query" @open="open" @create="create" />
@@ -421,13 +436,13 @@ onUnmounted(() => {
         <button @click="confirmDelete=false">取消</button><button class="danger" @click="remove">确认删除</button>
       </div>
       <div class="tools" v-else-if="picking">
-        <span>插入图片</span>
-        <button @click="insertImage('take-photo')">拍照</button>
-        <button @click="insertImage('pick-image')">相册</button>
+        <button @click="insertMedia('take-photo')">拍照</button>
+        <button @click="insertMedia('record-video')">录像</button>
+        <button @click="insertMedia('pick-media')">相册</button>
         <button @click="picking=false">取消</button>
       </div>
       <div v-else class="tools">
-        <button :disabled="busy" @click="picking=true">图片</button>
+        <button :disabled="busy" @click="picking=true">图片视频</button>
         <button :disabled="!selected.parent_id" @click="move('outdent')">提级</button>
         <button :disabled="current?.first" @click="move('indent')">缩进</button>
         <button @click="add(selected.id)">下方新增</button>
