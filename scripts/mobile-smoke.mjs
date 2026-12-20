@@ -25,6 +25,7 @@ function mockCommands() {
       if (action === 'export' && !window.prepared) throw Error('未准备导出文件')
       const kind = { 'take-photo': 'image', 'pick-media': 'image', 'pick-image': 'image', 'record-video': 'video' }
       if (action.startsWith('remind:')) window.alarms = JSON.parse(action.slice(7))
+      if (action.startsWith('widget:')) window.widget = JSON.parse(action.slice(7))
       if (action === 'notify-permission') window.notifyStatus = 'notify=1;exact=1'
       const reply = action === 'remind-status' ? window.notifyStatus ?? 'notify=0;exact=1'
         : action === 'take-target' ? (window.target ?? 'none') : kind[action] ?? 'ok'
@@ -261,6 +262,9 @@ try {
   const due = new Date(when).getTime()
   assert.deepEqual(alarms.map(a => [a.key, a.at, a.title]), [['1:soon:' + due + ':60', due - 3600_000, '整理'], ['1:due:' + due, due, '整理']])
   assert.equal(await p.locator('.hint').count(), 0)
+  // 桌面小组件收到同一份待办。
+  const widget = await p.evaluate(() => window.widget)
+  assert.deepEqual([widget.total, widget.items[0].text, widget.items[0].when, widget.items[0].timed], [1, '整理', due, true])
   // 点开提醒通知：打开任务所在页并标出任务。
   await p.evaluate(() => { window.target = '1:1'; dispatchEvent(new Event('task-target')) })
   await p.locator('.entry.marked').waitFor()
@@ -268,9 +272,14 @@ try {
   await tap('任务')
   await p.locator('.check').tap()
   await p.waitForFunction(() => window.alarms?.length === 0)
+  await p.waitForFunction(() => window.widget?.total === 0)
   await tap('已完成 1')
   await p.locator('.check').tap()
   await tap('未完成 1')
+  // 桌面小组件的「＋ 记一笔」：回到今天的日记并开始一条新记录。
+  await p.evaluate(() => { window.target = 'capture'; dispatchEvent(new Event('task-target')) })
+  await p.waitForFunction(() => document.activeElement?.tagName === 'TEXTAREA' && document.activeElement.value === '')
+  await tap('完成')
   await tap('复习')
   await tap('显示答案')
   await p.getByText('四', { exact: true }).waitFor()

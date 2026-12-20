@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">"logseq-first"</string>
     <string name="main_activity_title">"logseq-first"</string>
+    <string name="widget_description">当前图谱的待办，点一下打开任务或记一笔</string>
 </resources>

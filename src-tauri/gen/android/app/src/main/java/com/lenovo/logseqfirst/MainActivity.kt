@@ -229,6 +229,10 @@ class MainActivity : TauriActivity() {
       pending = reply
       val data = message.data ?: ""
       try {
+        if (data.startsWith("widget:")) {
+          Widget.save(this, data.removePrefix("widget:"))
+          return@addWebMessageListener finishTransfer("ok")
+        }
         if (data.startsWith("remind:")) {
           Reminders.replace(this, data.removePrefix("remind:"))
           return@addWebMessageListener finishTransfer("ok")
@@ -302,6 +306,12 @@ class MainActivity : TauriActivity() {
   }
 
   private fun takeTarget(intent: Intent?) {
+    if (intent?.getBooleanExtra(Widget.EXTRA_CAPTURE, false) == true) {
+      intent.removeExtra(Widget.EXTRA_CAPTURE)
+      target = "capture"
+      web?.evaluateJavascript("window.dispatchEvent(new Event('task-target'))", null)
+      return
+    }
     val page = intent?.getLongExtra(Reminders.EXTRA_PAGE, 0) ?: 0
     val block = intent?.getLongExtra(Reminders.EXTRA_BLOCK, 0) ?: 0
     if (page <= 0 || block <= 0) return

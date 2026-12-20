@@ -89,6 +89,32 @@ export function plan(tasks: TimedTask[], now: number): Alarm[] {
   return alarms.sort((a, b) => a.at - b.at).slice(0, LIMIT)
 }
 
+/** 桌面小组件的一行：when 是排序用的时刻（只有日期时为当天 0 点），timed 表示精确到分钟。 */
+export type WidgetItem = { page: number; block: number; text: string; when: number | null; timed: boolean; due: boolean; doing: boolean }
+export const WIDGET_ROWS = 8
+
+function midnight(day: string) {
+  const [y, m, d] = day.split('-').map(Number)
+  const at = new Date(y, m - 1, d).getTime()
+  return Number.isFinite(at) ? at : null
+}
+
+/** 桌面小组件显示的待办：有截止或计划的按时间排在前面，其余保持任务页的顺序。私密任务只显示占位。 */
+export function widgetItems(tasks: TimedTask[]): { total: number; items: WidgetItem[] } {
+  const open = tasks.filter(t => t.marker !== 'DONE')
+  const items = open.map((t, index) => {
+    const timed = t.deadline_at !== null
+    const day = t.deadline_day ?? t.scheduled_day
+    const when = timed ? t.deadline_at : day ? midnight(day) : null
+    // 只有日期的截止日按当天结束排序，已过点的定时截止排在当天截止的前面。
+    const order = when === null ? Infinity : !timed && t.deadline_day ? when + 86_400_000 - 1 : when
+    return { index, order, item: { page: t.page_id, block: t.block_id, text: taskSummary(t.content), when, timed,
+      due: timed || !!t.deadline_day, doing: t.marker === 'DOING' } }
+  })
+  items.sort((a, b) => a.order - b.order || a.index - b.index)
+  return { total: open.length, items: items.slice(0, WIDGET_ROWS).map(x => x.item) }
+}
+
 /** 系统通知权限和准时闹钟权限，由数据页和任务页显示。 */
 export const reminderState = reactive({ supported: false, notify: true, exact: true, upcoming: 0 })
 
@@ -104,7 +130,7 @@ export async function reminderStatus() {
 let timer: ReturnType<typeof setTimeout> | undefined
 let running: Promise<void> | undefined
 
-/** 把当前图谱的提醒交给系统。编辑、同步、勾选后都会调用，短时间内多次调用只做一次。 */
+/** 把当前图谱的提醒和桌面小组件的待办交给系统。编辑、同步、勾选后都会调用，短时间内多次调用只做一次。 */
 export function refreshReminders(delay = 1000) {
   if (!nativeAvailable()) return
   clearTimeout(timer)
@@ -114,15 +140,17 @@ export function refreshReminders(delay = 1000) {
       const alarms = plan(tasks, Date.now())
       reminderState.upcoming = alarms.length
       await nativeText('remind:' + JSON.stringify(alarms))
+      await nativeText('widget:' + JSON.stringify(widgetItems(tasks)))
       await reminderStatus()
     }).catch(() => undefined)
   }, delay)
 }
 
-/** 通知被点开时，原生端记下要打开的任务。 */
-export async function takeTarget(): Promise<{ page: number; block: number } | undefined> {
+/** 点开通知或桌面小组件时，原生端记下要打开的任务，或要新建一条快速记录。 */
+export async function takeTarget(): Promise<{ page: number; block: number } | 'capture' | undefined> {
   if (!nativeAvailable()) return
   const text = await nativeText('take-target').catch(() => '')
+  if (text === 'capture') return 'capture'
   const m = /^(\d+):(\d+)$/.exec(text)
   return m ? { page: Number(m[1]), block: Number(m[2]) } : undefined
 }

@@ -64,6 +64,8 @@ object Reminders {
     }
     prefs.edit().putString("posted", posted.toString()).apply()
     arm(context, next)
+    // Alarms fire around deadlines, boots and clock changes: redraw the widget's labels too.
+    Widget.update(context)
   }
 
   private fun post(context: Context, alarm: JSONObject) {

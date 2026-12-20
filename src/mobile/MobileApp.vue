@@ -308,6 +308,13 @@ async function openTarget() {
   const t = await takeTarget()
   if (!t) return
   for (let i = 0; i < 50 && (busy.value || managing.value); i++) await new Promise(r => setTimeout(r, 100))
+  aiOpen.value = false
+  // 桌面小组件的「＋」：打开今天的日记并新建一条记录。
+  if (t === 'capture') {
+    if (selected.value) await run(finish)
+    await day()
+    return add()
+  }
   await open(t.page, t.block)
 }
 function finish() {
