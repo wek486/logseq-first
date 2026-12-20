@@ -1306,7 +1306,10 @@ mod tests {
         let desktop = Arc::new(Database::new(root).unwrap());
         // A real 96x64 teal PNG so the phone preview can be checked by eye.
         const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x60\x00\x00\x00\x40\x08\x02\x00\x00\x00\x6a\x56\xe5\x59\x00\x00\x00\x67\x49\x44\x41\x54\x78\xda\xed\xd0\x31\x0d\x00\x00\x08\x03\xb0\xa9\x45\x02\xfa\xe7\x80\x9b\xa3\x49\x15\x34\xd9\xe1\xa2\x40\x90\x20\x41\x82\x04\x09\x12\x24\x08\x41\x82\x04\x09\x12\x24\x48\x90\x20\x04\x09\x12\x24\x48\x90\x20\x41\x82\x10\x24\x48\x90\x20\x41\x82\x04\x09\x12\x84\x20\x41\x82\x04\x09\x12\x24\x48\x10\x82\x04\x09\x12\x24\x48\x90\x20\x41\x08\x12\x24\x48\x90\x20\x41\x82\x04\x09\x42\x90\x20\x41\x82\xfe\x29\x62\x6a\xa1\x2d\x93\x0f\xb6\xbf\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
-        image(&desktop, "电脑端同步验证", PNG);
+        // Bytes after IEND make each run's image new to a phone that kept earlier test assets.
+        let mut png = PNG.to_vec();
+        png.extend_from_slice(&getrandom::u64().unwrap().to_le_bytes());
+        image(&desktop, "电脑端同步验证", &png);
         // Optional real MP4 for the on-demand download round. A trailing `free` box
         // keeps it playable while giving it a hash the phone does not have yet.
         let desktop_video = std::env::var("LF_EMULATOR_DESKTOP_VIDEO").ok().map(|source| {
@@ -1321,6 +1324,22 @@ mod tests {
             super::super::save_block(&conn, block.id, &format!("{{{{video {path}}}}}{{width=560 align=center}}"), false, None).unwrap();
             path
         });
+        // Optional learning-progress round: a course with one finished lesson; the phone finishes
+        // the second one and adds a timestamped note before the trusted round.
+        let study = std::env::var("LF_EMULATOR_STUDY").as_deref() == Ok("1");
+        if study {
+            let conn = desktop.open().unwrap();
+            for (n, video) in [(1, "BV1GJ411x7h7?p=1"), (2, "BV1GJ411x7h7?p=2")] {
+                let page = super::super::find_or_create_page(&conn, &format!("模拟器课程 · 第{n}课")).unwrap().id;
+                let block = super::super::insert_block(&conn, page, None, None).unwrap();
+                super::super::save_block(&conn, block.id, &format!("{{{{video bilibili:{video}}}}}"), false, None).unwrap();
+            }
+            conn.batch("INSERT INTO courses(name) VALUES('模拟器课程');
+                INSERT INTO course_lessons(course_id,video_id,block_id,title,position)
+                  SELECT 1,v.video_id,v.block_id,'第'||r.part||'课',r.part FROM block_videos v JOIN video_resources r ON r.id=v.video_id;
+                INSERT INTO video_study(video_id,completed_day) SELECT id,'2026-12-19' FROM video_resources WHERE part=1;
+                UPDATE study_settings SET daily_goal=2;").unwrap();
+        }
         let listener = rebind(19086);
         let mut key = [0; 32];
         getrandom::fill(&mut key).unwrap();
@@ -1369,6 +1388,15 @@ mod tests {
         // With a desktop video, this round is the one the phone's 下载到本机 tap starts.
         let expected = usize::from(desktop_video.is_some());
         assert!(summary.notes.sent >= 1 && summary.assets.sent == expected, "增量回连结果不符：{summary:?}");
+        if study {
+            let conn = desktop.open().unwrap();
+            let done = conn.query("SELECT r.part,s.completed_day FROM video_resources r JOIN video_study s ON s.video_id=r.id ORDER BY r.part", &[], |r| (r.int(0), r.text(1))).unwrap();
+            eprintln!("study marks on desktop: {done:?}");
+            assert!(done.len() == 2 && done.iter().all(|(_, day)| day.is_some()), "未收到手机上的学完标记");
+            let notes = conn.query("SELECT b.content FROM video_anchors a JOIN blocks b ON b.id=a.block_id", &[], |r| r.text(0).unwrap()).unwrap();
+            eprintln!("lesson notes on desktop: {notes:?}");
+            assert!(!notes.is_empty(), "未收到手机上的时间点笔记");
+        }
         // Third round after revocation: the handshake is refused.
         let id = super::devices::trusted(&desktop).unwrap().pop().unwrap().id;
         desktop.registry().unwrap().execute("DELETE FROM trusted_devices WHERE id=?1", &[crate::sqlite::Value::Text(&id)]).unwrap();

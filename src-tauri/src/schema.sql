@@ -238,6 +238,64 @@ CREATE TABLE IF NOT EXISTS study_settings (
     daily_goal INTEGER NOT NULL DEFAULT 1
 );
 INSERT OR IGNORE INTO study_settings(id) VALUES(1);
+
+-- 学习记录最后修改的时间（毫秒），跨设备同步时按记录比较，较新的一方胜出。
+-- key：pos:<视频> 播放位置，mark:<视频> 稍后看与完成，course:<小写课程名> 课程（gone=1 表示已删除），goal 每日目标。
+-- <视频> 是 平台:编号:分P，两端一致。没有记录的旧数据按 0 处理。
+CREATE TABLE IF NOT EXISTS study_stamps (
+    key TEXT PRIMARY KEY,
+    at INTEGER NOT NULL,
+    gone INTEGER NOT NULL DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS study_stamp_position AFTER INSERT ON video_progress BEGIN
+    INSERT INTO study_stamps(key,at) SELECT 'pos:'||platform||':'||external_id||':'||part,
+        CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) FROM video_resources WHERE id=NEW.video_id
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_position_update AFTER UPDATE OF position_ms ON video_progress
+WHEN NEW.position_ms IS NOT OLD.position_ms BEGIN
+    INSERT INTO study_stamps(key,at) SELECT 'pos:'||platform||':'||external_id||':'||part,
+        CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) FROM video_resources WHERE id=NEW.video_id
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+-- 只累计观看时长的插入不算标记修改，否则会用「未完成」盖掉另一端的完成记录。
+CREATE TRIGGER IF NOT EXISTS study_stamp_mark AFTER INSERT ON video_study
+WHEN NEW.later<>0 OR NEW.completed_day IS NOT NULL BEGIN
+    INSERT INTO study_stamps(key,at) SELECT 'mark:'||platform||':'||external_id||':'||part,
+        CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) FROM video_resources WHERE id=NEW.video_id
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_mark_update AFTER UPDATE OF later,completed_day ON video_study
+WHEN NEW.later IS NOT OLD.later OR NEW.completed_day IS NOT OLD.completed_day BEGIN
+    INSERT INTO study_stamps(key,at) SELECT 'mark:'||platform||':'||external_id||':'||part,
+        CAST((julianday('now')-2440587.5)*86400000 AS INTEGER) FROM video_resources WHERE id=NEW.video_id
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_course AFTER INSERT ON courses BEGIN
+    INSERT INTO study_stamps(key,at) VALUES('course:'||lower(NEW.name),CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_course_rename AFTER UPDATE OF name ON courses
+WHEN lower(NEW.name)<>lower(OLD.name) BEGIN
+    INSERT INTO study_stamps(key,at,gone) VALUES('course:'||lower(OLD.name),CAST((julianday('now')-2440587.5)*86400000 AS INTEGER),1)
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=1;
+    INSERT INTO study_stamps(key,at) VALUES('course:'||lower(NEW.name),CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_course_delete AFTER DELETE ON courses BEGIN
+    INSERT INTO study_stamps(key,at,gone) VALUES('course:'||lower(OLD.name),CAST((julianday('now')-2440587.5)*86400000 AS INTEGER),1)
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=1;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_lesson AFTER INSERT ON course_lessons BEGIN
+    INSERT INTO study_stamps(key,at) SELECT 'course:'||lower(name),CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)
+        FROM courses WHERE id=NEW.course_id
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at,gone=0;
+END;
+CREATE TRIGGER IF NOT EXISTS study_stamp_goal AFTER UPDATE OF daily_goal ON study_settings
+WHEN NEW.daily_goal IS NOT OLD.daily_goal BEGIN
+    INSERT INTO study_stamps(key,at) VALUES('goal',CAST((julianday('now')-2440587.5)*86400000 AS INTEGER))
+    ON CONFLICT(key) DO UPDATE SET at=excluded.at;
+END;
 CREATE TABLE IF NOT EXISTS video_subtitles (
     video_id INTEGER PRIMARY KEY REFERENCES video_resources(id) ON DELETE CASCADE,
     file_name TEXT NOT NULL,

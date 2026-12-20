@@ -69,6 +69,9 @@ struct Envelope {
     // Only receipts, not the titles of deleted pages or other devices' notes.
     receipts: Vec<String>,
     hidden: BTreeSet<String>,
+    /// Learning progress and courses, merged record by record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    study: Option<study_sync::Study>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +82,8 @@ struct Reply {
     pages: Pages,
     digests: BTreeMap<String, String>,
     report: Report,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    study: Option<study_sync::Study>,
 }
 #[cfg(desktop)]
 /// Result of one desktop merge round.
@@ -428,6 +433,7 @@ fn envelope(db: &Db, peer: Option<&str>, force: &BTreeSet<String>) -> Result<(En
         same,
         receipts,
         hidden: hidden(db)?,
+        study: None,
     };
     Ok((envelope, all))
 }
@@ -442,7 +448,11 @@ pub(super) fn offer(
     force: &BTreeSet<String>,
 ) -> Result<Vec<u8>> {
     let db = Db::open(&backup::checked_path(database, graph_id)?)?;
-    db.transaction(|| json(&envelope(&db, peer, force)?.0))
+    db.transaction(|| {
+        let mut envelope = envelope(&db, peer, force)?.0;
+        envelope.study = Some(study_sync::export(&db)?);
+        json(&envelope)
+    })
 }
 
 #[cfg(desktop)]
@@ -487,6 +497,9 @@ fn check_envelope(remote: &Envelope) -> Result<()> {
         })
     {
         return Err(INVALID.into());
+    }
+    if let Some(study) = &remote.study {
+        study_sync::validate(study)?;
     }
     validate(&remote.pages)
 }
@@ -643,15 +656,26 @@ pub(super) fn exchange(database: &Database, graph_id: i64, offer: &[u8]) -> Resu
             }
             digests.insert(name.clone(), h);
         }
+        apply(database, graph_id, &db, &peer, &local, &merged.pages)?;
+        // Pages first: lessons point at blocks that may have just arrived.
+        let study = match &remote.study {
+            Some(theirs) => {
+                let mine = study_sync::export(&db)?;
+                let combined = study_sync::merge(&mine, theirs, false);
+                study_sync::apply(&db, &mine, &combined)?;
+                Some(combined)
+            }
+            None => None,
+        };
         let reply = Reply {
             sender: uid(&db)?,
             request: digest(offer),
             pages,
             digests,
             report: merged.report.clone(),
+            study,
         };
         let bytes = json(&reply)?;
-        apply(database, graph_id, &db, &peer, &local, &merged.pages)?;
         Ok(Outcome::Reply(bytes, merged.report))
     })
 }
@@ -679,7 +703,10 @@ pub(super) fn finish(
     let db = database.edit()?;
     db.transaction(|| {
         let (now, local) = envelope(&db, Some(&response.sender), force)?;
-        if json(&now)? != offer {
+        // Progress saved by a playing video during the exchange is not an edit: compare notes only.
+        let mut sent: Envelope = parse(offer)?;
+        sent.study = None;
+        if json(&now)? != json(&sent)? {
             return Err("同步期间手机笔记已修改，未覆盖本机内容，请稍后重试".into());
         }
         let mut after = Pages::new();
@@ -695,6 +722,11 @@ pub(super) fn finish(
             after.insert(name.clone(), page);
         }
         apply(database, graph_id, &db, &response.sender, &local, &after)?;
+        if let Some(merged) = &response.study {
+            study_sync::validate(merged)?;
+            let mine = study_sync::export(&db)?;
+            study_sync::apply(&db, &mine, &study_sync::merge(&mine, merged, true))?;
+        }
         std::mem::swap(&mut response.report.received, &mut response.report.sent);
         Ok(response.report)
     })
@@ -750,6 +782,34 @@ mod tests {
             .query("SELECT content FROM blocks ORDER BY content", &[], |r| {
                 r.text(0).unwrap()
             })
+    }
+
+    #[test]
+    fn courses_and_progress_follow_the_notes_and_playback_does_not_abort_sync() -> Result<()> {
+        pair(|pc, m| {
+            let db = pc.open()?;
+            let page = find_or_create_page(&db, "Rust · P1")?;
+            let block = insert_block(&db, page.id, None, None)?.id;
+            save_block(&db, block, "{{video bilibili:BV1234567890?p=1}}", false, None)?;
+            db.batch("INSERT INTO courses(name) VALUES('Rust');
+                INSERT INTO course_lessons(course_id,video_id,block_id,title,position)
+                  SELECT 1,video_id,block_id,'第一课',0 FROM block_videos;
+                INSERT INTO video_study(video_id,completed_day) SELECT video_id,'2026-12-20' FROM block_videos;")?;
+            round(pc, m)?;
+            let phone = m.open()?;
+            assert_eq!(phone.query("SELECT c.name,l.title,s.completed_day FROM courses c JOIN course_lessons l ON l.course_id=c.id
+                JOIN video_study s ON s.video_id=l.video_id", &[], |r| (r.text(0).unwrap(), r.text(1).unwrap(), r.text(2).unwrap()))?,
+                [("Rust".to_string(), "第一课".to_string(), "2026-12-20".to_string())]);
+            // The phone keeps playing while the desktop merges; its newer position survives and travels next round.
+            phone.batch("INSERT INTO video_progress(video_id,position_ms) SELECT video_id,1000 FROM block_videos")?;
+            let t = talk(pc, m)?;
+            phone.batch("UPDATE video_progress SET position_ms=42000")?;
+            finish(m, 1, &t.offer, &t.reply, &t.force)?;
+            assert_eq!(phone.query("SELECT position_ms FROM video_progress", &[], |r| r.int(0))?, [42000]);
+            round(pc, m)?;
+            assert_eq!(db.query("SELECT position_ms FROM video_progress", &[], |r| r.int(0))?, [42000]);
+            Ok(())
+        })
     }
 
     #[test]

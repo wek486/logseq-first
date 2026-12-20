@@ -14,6 +14,12 @@ function mockCommands() {
     assets: { received: 1, sent: 0, linked: 0, failed: 0, skipped: 0 } }
   let rated = false
   const entries = []
+  const clip = (id, block, title) => ({ id, block_id: block, page_id: 7, page: 'Rust · ' + title, platform: 'local',
+    external_id: 'assets/' + String(id).repeat(12) + '.mp4', part: 1, title, duration: 600000, progress: id === 1 ? 65000 : 0,
+    last: id === 1 ? '2026-12-20 08:00:00' : null, later: false, done: null, notes: 0, cards: 0, watched: 0 })
+  const study = { goal: 1, videos: [clip(1, 11, '第一课'), clip(2, 12, '第二课')],
+    courses: [{ id: 1, name: 'Rust 入门', lessons: [{ video_id: 1, block_id: 11, title: '第一课' }, { video_id: 2, block_id: 12, title: '第二课' }] }] }
+  const lessonNotes = []
   window.NoteDocuments = {
     postMessage(action) {
       if (action === 'export' && !window.prepared) throw Error('未准备导出文件')
@@ -97,6 +103,18 @@ function mockCommands() {
           : []
         case 'list_page_choices': return [{ id: 1, title: '日志', journal_day: null }, { id: 3, title: '周报', journal_day: null }]
         case 'open_page': return { id: 3, title: args.title, journal_day: null }
+        case 'study_library': return structuredClone(study)
+        case 'lesson_notes': return lessonNotes.filter(l => l.root === args.blockId)
+        case 'add_lesson_note': lessonNotes.push({ root: args.blockId, id: 100 + lessonNotes.length, content: args.content,
+          start: 65000, card: false }); return
+        case 'set_study': {
+          if (args.goal) { study.goal = args.goal; return }
+          const v = study.videos.find(c => c.id === args.videoId)
+          if (args.action === 'complete') v.done = args.day
+          if (args.action === 'later') v.later = !v.later
+          if (args.action === 'undo') v.done = null
+          return
+        }
         case 'review_queue': return { blocks: rated ? [] : [card], reviewed: +rated, remaining: +!rated }
         case 'rate_card': rated = args.id === card.id && args.rating === 'good'; return
         default: throw Error(command)
@@ -238,6 +256,30 @@ try {
   await p.getByText('四', { exact: true }).waitFor()
   await tap('记得')
   await p.getByText('今日复习完成').waitFor()
+  // 学习中心：课程进度、继续学习、时间点笔记、标为学完后进入下一课。
+  await tap('学习')
+  await p.getByText('已完成 0 / 2 课').waitFor()
+  await p.getByText('从 01:05 继续 · 本地视频').waitFor()
+  await tap('继续')
+  await p.getByText('这段视频还不在手机上').waitFor()
+  await p.getByLabel('时间点').fill('01:05')
+  await p.getByLabel('笔记内容').fill('所有权')
+  await tap('记下来')
+  await p.locator('.notes').getByText('所有权').waitFor()
+  assert.equal(await p.locator('.notes .at').textContent(), '01:05')
+  await tap('标为学完')
+  await p.locator('.lesson-title').getByText('第二课').waitFor()
+  await tap('今日 1 / 1 课')
+  await p.getByLabel(/每日目标/).fill('3')
+  await tap('保存')
+  await p.getByText('今日 1 / 3 课').waitFor()
+  await tap('‹ Rust 入门')
+  await p.getByText('已完成 1 / 2 课').waitFor()
+  assert.equal(await p.locator('.num.done').count(), 1)
+  // 系统返回键：课程目录 → 学习首页。
+  await p.evaluate(() => dispatchEvent(new Event('mobile-back', { cancelable: true })))
+  await p.locator('h1', { hasText: '学习' }).waitFor()
+  await p.getByText('已完成 1 / 2 课').waitFor()
   await tap('数据管理')
   await p.getByRole('combobox', { name: /自动备份/ }).selectOption('6')
   await tap('保存设置')

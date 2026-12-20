@@ -8,7 +8,8 @@ import { onlineVideoEmbed, type OnlineVideo } from './video-source'
 
 // 统一的视频播放器：本地视频用 <video>，YouTube / B 站用官方嵌入 iframe，并创建对应的适配器。
 // playerKey 是所在视频块的 ID，登记后子块里的时间戳可以通过它控制这个播放器。
-const props = defineProps<{ src?: string; online?: OnlineVideo; playerKey?: number; graphId?: number; videoId?: number; start?: number }>()
+// plain：手机从资源协议直接播放，不带 crossorigin（只有电脑截帧需要）。
+const props = defineProps<{ src?: string; online?: OnlineVideo; playerKey?: number; graphId?: number; videoId?: number; start?: number; plain?: boolean }>()
 const emit = defineEmits<{ error: [message: string]; ended: []; sample: [seconds: number, duration?: number] }>()
 let persist: ReturnType<typeof progressWriter> | undefined
 let started = false
@@ -121,7 +122,7 @@ defineExpose({ player, state })
 
 <template>
   <span ref="host" class="video-player-host">
-    <video v-if="!online" ref="video" class="video-player-media" crossorigin="anonymous" :src="src" controls preload="metadata" playsinline @ended="emit('ended')"
+    <video v-if="!online" ref="video" class="video-player-media" :crossorigin="plain ? undefined : 'anonymous'" :src="src" controls preload="metadata" playsinline @ended="emit('ended')"
       aria-label="本地视频播放器" @error="emit('error', '无法播放此视频。可尝试 MP4（H.264）或 WebM。')" />
     <iframe v-else :key="`${online.platform}:${online.id}:${online.part}:${reload.count}`" ref="frame"
       class="video-player-media" :src="embedSrc" :title="online.platform === 'bilibili' ? 'B站视频播放器' : 'YouTube 视频播放器'"

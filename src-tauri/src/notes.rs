@@ -15,12 +15,12 @@ use tauri::State;
 pub mod ai_io;
 pub mod backup;
 pub mod sync;
+mod study_sync;
 pub mod lan;
 pub mod devices;
 pub mod files;
 #[cfg(any(target_os = "android", test))]
 pub mod portable;
-#[cfg(desktop)]
 pub mod courses;
 #[cfg(desktop)]
 pub mod subtitles;
@@ -33,7 +33,6 @@ pub mod decor;
 pub mod task_timing;
 #[cfg(desktop)]
 pub mod tools;
-#[cfg(desktop)]
 pub mod video;
 pub mod workspace;
 
@@ -49,7 +48,6 @@ pub fn init(path: &Path) -> Result<()> {
                   UPDATE blocks SET marker = substr(content, 1, instr(content,' ') - 1)
                   WHERE marker IS NOT substr(content, 1, instr(content,' ') - 1)
                     AND (substr(content,1,5) IN ('TODO ', 'DONE ') OR substr(content,1,6) = 'DOING ');")?;
-        #[cfg(desktop)]
         video::reindex_if_needed(&db)?;
         Ok(())
     })
@@ -720,7 +718,6 @@ fn save_block(db: &Db, id: i64, content: &str, collapsed: bool, day: Option<&str
     )?;
     if old.content != content {
         review::sync_card(db, id, content, day)?;
-        #[cfg(desktop)]
         video::sync_block(db, id, content)?;
         db.execute("DELETE FROM links WHERE source_block_id = ?1", &[Int(id)])?;
         let source = link_source(content);

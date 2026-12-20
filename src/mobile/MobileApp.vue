@@ -6,6 +6,7 @@ import MobileTasks from './MobileTasks.vue'
 import MobileReview from './MobileReview.vue'
 import MobileSearch from './MobileSearch.vue'
 import MobileData from './MobileData.vue'
+import MobileStudy from './MobileStudy.vue'
 import MobileImage from './MobileImage.vue'
 import MobileVideo from './MobileVideo.vue'
 import MobileBlock from './MobileBlock.vue'
@@ -25,9 +26,11 @@ const tabs = [
   ['查找', 'M17 10a7 7 0 11-14 0 7 7 0 0114 0zm-2 5 6 6'],
   ['任务', 'M20 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V6a2 2 0 012-2h9M8 11l4 4 9-11'],
   ['复习', 'M3 11a9 9 0 119 10 9 9 0 01-7-3M3 5v6h6m3-4v6l4 2'],
+  ['学习', 'M3 6a2 2 0 012-2h14a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2zm7 3v4.5l4-2.25zM8 21h8'],
   ['数据管理', 'M4 6a8 3 0 1016 0a8 3 0 10-16 0v12a8 3 0 0016 0V6M4 12a8 3 0 0016 0'],
 ]
 const managing = ref(false)
+const study = ref<InstanceType<typeof MobileStudy>>()
 const tab = ref(0)
 const query = ref('')
 const note = ref<Note>()
@@ -466,6 +469,7 @@ function back(event: Event) {
   if (confirmDelete.value) confirmDelete.value = false
   else if (picking.value) picking.value = false
   else if (selected.value) void run(finish)
+  else if (tab.value === 4 && !note.value && study.value?.back()) return
   else if (trail.value.length) goBack()
   else if (tab.value && note.value) void navigate(tab.value)
   else if (tab.value === 1 && query.value) query.value = ''
@@ -484,7 +488,7 @@ configureSync({
 })
 function syncTap() {
   if (syncState.state === 'syncing') return
-  if (syncState.state === 'paused' || syncState.state === 'none') return navigate(4)
+  if (syncState.state === 'paused' || syncState.state === 'none') return navigate(5)
   void syncNow().catch(e => { error.value = String(e) })
 }
 const syncLabel = computed(() => {
@@ -582,7 +586,8 @@ onUnmounted(() => {
       <MobileSearch v-else-if="tab===1" v-model="query" @open="open" @create="create" />
       <MobileTasks v-else-if="tab===2" @open="open" />
       <MobileReview v-else-if="tab===3" @open="open" />
-      <MobileData v-else-if="tab===4" @busy="managing = $event" />
+      <MobileStudy v-else-if="tab===4" ref="study" :graph="graph" :version="imageVersion" @open="open" />
+      <MobileData v-else-if="tab===5" @busy="managing = $event" />
       <p v-else-if="busy">正在打开日记…</p>
     </main>
     <footer v-if="selected">

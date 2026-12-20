@@ -42,7 +42,7 @@ body { margin:0; background:#fafbf9 }
 .mobile-app .entry :is(.body,textarea) { flex:1; padding:13px 0; white-space:pre-wrap; overflow-wrap:anywhere; text-align:left; line-height:1.65 }
 .mobile-app .entry textarea { border:0; background:none; outline:none; resize:none; overflow:auto; max-height:45vh }
 .mobile-app > :is(nav,footer) { background:white; border-top:1px solid var(--line); padding:6px 10px; flex:none }
-.mobile-app nav button { flex:1; color:var(--muted); font-size:12px; padding:4px }
+.mobile-app nav button { flex:1; min-width:0; color:var(--muted); font-size:12px; padding:4px 0; white-space:nowrap }
 .mobile-app nav button[aria-current] { color:var(--accent); font-weight:700 }
 .mobile-app nav svg { display:block; width:23px; height:23px; margin:0 auto 3px }
 .mobile-app .tools button { padding:0 6px; min-width:42px; border-radius:12px }
