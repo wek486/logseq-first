@@ -26,7 +26,7 @@ pub(super) fn hex_digest(bytes: &[u8]) -> String {
     finish_digest(state, remainder, bytes.len() as u64)
 }
 
-pub(super) fn hex_digest_reader(reader: impl Read) -> io::Result<String> {
+pub(crate) fn hex_digest_reader(reader: impl Read) -> io::Result<String> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut state = INITIAL;
     let mut block = [0; 64];

@@ -11,11 +11,28 @@ use std::{
 };
 use tauri::State;
 
+#[cfg(desktop)]
+pub mod ai_io;
+pub mod backup;
+pub mod sync;
+pub mod lan;
+#[cfg(any(target_os = "android", test))]
+pub mod portable;
+#[cfg(desktop)]
+pub mod courses;
+#[cfg(desktop)]
+pub mod subtitles;
+pub mod history;
 pub mod review;
+pub mod search;
 pub mod graph;
 pub mod graphs;
 pub mod decor;
 pub mod task_timing;
+#[cfg(desktop)]
+pub mod tools;
+#[cfg(desktop)]
+pub mod video;
 pub mod workspace;
 
 pub use graphs::Database;
@@ -29,7 +46,10 @@ pub fn init(path: &Path) -> Result<()> {
                     AND substr(content,1,6) <> 'DOING ';
                   UPDATE blocks SET marker = substr(content, 1, instr(content,' ') - 1)
                   WHERE marker IS NOT substr(content, 1, instr(content,' ') - 1)
-                    AND (substr(content,1,5) IN ('TODO ', 'DONE ') OR substr(content,1,6) = 'DOING ');")
+                    AND (substr(content,1,5) IN ('TODO ', 'DONE ') OR substr(content,1,6) = 'DOING ');")?;
+        #[cfg(desktop)]
+        video::reindex_if_needed(&db)?;
+        Ok(())
     })
 }
 
@@ -188,7 +208,7 @@ pub fn set_blocks_marker(
     block_ids: Vec<i64>,
     marker: Option<String>,
 ) -> Result<Vec<Block>> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| {
         let mut updated = Vec::with_capacity(block_ids.len());
         for id in block_ids {
@@ -267,7 +287,7 @@ pub fn get_or_create_journal(database: State<Database>, day: String) -> Result<P
     ensure_journal(&database.open()?, &day)
 }
 
-fn ensure_journal(db: &Db, day: &str) -> Result<Page> {
+pub(crate) fn ensure_journal(db: &Db, day: &str) -> Result<Page> {
     let valid_shape = day.len() == 10
         && day.bytes().enumerate().all(|(index, byte)| {
             if index == 4 || index == 7 {
@@ -597,7 +617,7 @@ pub fn create_block(
     after_id: Option<i64>,
     parent_id: Option<i64>,
 ) -> Result<Block> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| insert_block(&db, page_id, after_id, parent_id))
 }
 
@@ -670,7 +690,7 @@ pub fn update_block(
     collapsed: bool,
     day: Option<String>,
 ) -> Result<Block> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| save_block(&db, id, &content, collapsed, day.as_deref()))
 }
 
@@ -686,6 +706,8 @@ fn save_block(db: &Db, id: i64, content: &str, collapsed: bool, day: Option<&str
     )?;
     if old.content != content {
         review::sync_card(db, id, content, day)?;
+        #[cfg(desktop)]
+        video::sync_block(db, id, content)?;
         db.execute("DELETE FROM links WHERE source_block_id = ?1", &[Int(id)])?;
         let source = link_source(content);
         for capture in LINKS.captures_iter(source) {
@@ -725,7 +747,7 @@ pub struct PanelItem {
 
 #[tauri::command]
 pub fn create_panel_item(database: State<Database>, item: PanelItem) -> Result<Vec<Block>> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| insert_panel_item(&db, item))
 }
 
@@ -759,7 +781,7 @@ fn insert_panel_item(db: &Db, item: PanelItem) -> Result<Vec<Block>> {
 
 #[tauri::command]
 pub fn delete_block(database: State<Database>, id: i64) -> Result<()> {
-    let db = database.open()?;
+    let db = database.edit()?;
     // Only delete an empty leaf so the editor cannot erase a hidden subtree.
     db.transaction(|| {
         let block = get_block(&db, id)?;
@@ -801,7 +823,7 @@ pub fn drop_block(
     target_id: i64,
     placement: String,
 ) -> Result<Vec<Block>> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| move_subtree(&db, id, target_id, &placement))
 }
 
@@ -1194,7 +1216,7 @@ pub fn move_block(
     id: Option<i64>,
     direction: Option<String>,
 ) -> Result<Vec<Block>> {
-    let db = database.open()?;
+    let db = database.edit()?;
     match (block_id, new_position, id, direction) {
         (Some(block_id), Some(new_position), None, None) => {
             db.transaction(|| move_block_to(&db, block_id, new_parent_id, new_position))

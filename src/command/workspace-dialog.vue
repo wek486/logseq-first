@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { formatJournalTitle } from './journal-date'
 import { downloadText } from './note-transfer'
+import RecoveryPanel from './recovery-panel.vue'
 import { defaults, readPreferences, type Preferences } from './workspace-preferences'
 
 type Page = { id: number; title: string; journal_day: string | null }
@@ -13,8 +14,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []; confirm: []; restore: [id: number]; change: [values: Partial<Preferences>]; import: [file: File]
   createGraph: [name: string, files: File[]]; switchGraph: [id: number]
+  versionRestored: [id: number]
 }>()
 const dialog = ref<HTMLDialogElement>()
+const recovering = ref(false)
+const recovery = computed(() => props.action === '页面历史' || props.action === '备份与恢复')
 const tab = ref('常规')
 const selectedFile = ref<File>()
 const graphFiles = ref<File[]>([])
@@ -45,7 +49,7 @@ watch(() => props.action, async (action) => {
 })
 
 function close() {
-  if (!props.busy) emit('close')
+  if (!props.busy && !recovering.value) emit('close')
 }
 
 function chooseFile(event: Event) {
@@ -80,12 +84,12 @@ function exportSettings() {
 </script>
 
 <template>
-  <dialog ref="dialog" class="workspace-dialog" :class="{ 'settings-dialog': settings }"
+  <dialog ref="dialog" class="workspace-dialog" :class="{ 'settings-dialog': settings, 'recovery-dialog': recovery }"
     aria-labelledby="workspace-dialog-title" @cancel.prevent="close">
     <template v-if="action">
       <header class="dialog-bar">
         <h2 id="workspace-dialog-title">{{ title }}</h2>
-        <button type="button" aria-label="关闭对话框" :disabled="busy" @click="close">
+        <button type="button" aria-label="关闭对话框" :disabled="busy || recovering" @click="close">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>
         </button>
       </header>
@@ -162,7 +166,10 @@ function exportSettings() {
         </section>
       </div>
       <div v-else class="dialog-body">
-        <template v-if="action === '所有图谱'">
+        <RecoveryPanel v-if="recovery" :graph-id="graphId" :page="action === '页面历史' ? page : undefined"
+          :graph-name="graphs.find(g => g.id === graphId)?.name ?? ''"
+          @busy="recovering = $event" @restored="emit('versionRestored', $event)" @switch="emit('switchGraph', $event)" />
+        <template v-else-if="action === '所有图谱'">
           <ul class="trash-items" aria-label="图谱列表">
             <li v-for="graph in graphs" :key="graph.id">
               <span>{{ graph.name }}</span>
@@ -229,6 +236,7 @@ function exportSettings() {
 .workspace-dialog { box-sizing:border-box; width:min(480px,calc(100% - 32px)); max-height:calc(100% - 40px); padding:0;
   border:1px solid var(--divider); border-radius:12px; color:var(--text); background:var(--content-bg); box-shadow:0 18px 50px #0012178f; }
 .workspace-dialog::backdrop { background:#071c24b5; }
+.recovery-dialog { width:min(760px,calc(100% - 32px)); }
 .settings-dialog { width:min(880px,calc(100% - 32px)); min-height:min(450px,calc(100% - 40px)); }
 .settings-dialog[open] { display:flex; flex-direction:column; }
 .dialog-bar { display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid var(--divider); }

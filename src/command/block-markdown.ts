@@ -5,6 +5,8 @@ import { gfmFromMarkdown } from 'mdast-util-gfm'
 import { defaultHandlers, toHast } from 'mdast-util-to-hast'
 import { gfm } from 'micromark-extension-gfm'
 import { h, type FunctionalComponent, type VNodeChild } from 'vue'
+import { formatRange, leadingTimestamp } from './video/timestamp'
+import { onlineVideoPattern, parseOnlineVideo, videoPlatformLabel, type OnlineVideo } from './video/video-source'
 
 export type ImageAlignment = 'left' | 'center' | 'right'
 export type ImageLayout = { width?: number; align: ImageAlignment }
@@ -16,13 +18,17 @@ export type ImagePart = ImageLayout & Caption & {
   markup: string
   baseMarkup: string
 }
-export type VideoPart = Caption & { path: string; start: number; markup: string; width: number; align: ImageAlignment }
+/** 视频块里的一个视频。online 为空表示本地视频，path 是 assets 路径；否则 path 是 bilibili:… / youtube:… */
+export type VideoPart = Caption & {
+  path: string; start: number; markup: string; width: number; align: ImageAlignment; online?: OnlineVideo
+}
 export type BlockMarkdown = { tree: Root; images: ImagePart[]; videos: VideoPart[]; hasTimestamp: boolean }
 
 const extensions = [gfm()]
 const mdastExtensions = [gfmFromMarkdown()]
 const localImage = /^assets\/[0-9a-f]{12}(?:[0-9a-f]{52})?\.(?:png|jpg|gif|webp|bmp)$/
-const localVideo = /\{\{video (assets\/[0-9a-f]{12}(?:[0-9a-f]{52})?\.(?:mp4|webm))\}\}(?:\{width=([1-9][0-9]{0,4}) align=(left|center|right)\})?/g
+const localVideo = new RegExp(String.raw`\{\{video (assets\/[0-9a-f]{12}(?:[0-9a-f]{52})?\.(?:mp4|webm)|${onlineVideoPattern})\}\}`
+  + String.raw`(?:\{width=([1-9][0-9]{0,4}) align=(left|center|right)\})?`, 'g')
 const videoCaption = /^ <!-- video(?: added=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z))?(?: caption=([^\s]*))? -->/
 const imageLayout = /^ <!-- image width=(auto|[1-9][0-9]{0,4}) align=(left|center|right)(?: added=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z))?(?: caption=([^\s]*))? -->/
 const allowedTags = new Set([
@@ -71,14 +77,6 @@ function webUrl(url: string, allowMail = false) {
   }
 }
 
-function leadingTimestamp(source: string) {
-  const match = source.match(/^\[(?:(\d{1,3}):)?(\d{1,2}):([0-5]\d)\]/)
-  if (!match) return
-  const minutes = Number(match[2])
-  if (match[1] && minutes > 59) return
-  return { markup: match[0], seconds: Number(match[1] ?? 0) * 3600 + minutes * 60 + Number(match[3]) }
-}
-
 export function parseBlockMarkdown(source: string, blockId: number, sourceOffset = 0): BlockMarkdown {
   const parsed = fromMarkdown(source, { extensions, mdastExtensions })
   const images: ImagePart[] = []
@@ -116,7 +114,9 @@ export function parseBlockMarkdown(source: string, blockId: number, sourceOffset
         let start = 0
         let offset = sourceStart
         if (sourceStart === 0 && timestamp && text.value.startsWith(timestamp.markup)) {
-          children.push({ type: 'element', tagName: 'note-timestamp', properties: timestamp, children: [] })
+          children.push({ type: 'element', tagName: 'note-timestamp', children: [], properties: {
+            markup: timestamp.markup, seconds: timestamp.start, ...(timestamp.end === undefined ? {} : { until: timestamp.end }),
+          } })
           hasTimestamp = true
           start = offset = timestamp.markup.length
         }
@@ -127,7 +127,8 @@ export function parseBlockMarkdown(source: string, blockId: number, sourceOffset
           const caption = source.slice(position + markup.length).match(videoCaption)
           if (match.index > start) children.push({ type: 'text', value: text.value.slice(start, match.index) })
           const index = videos.push({
-            path: match[1], start: position + sourceOffset, markup: markup + (caption?.[0] ?? ''),
+            path: match[1], online: parseOnlineVideo(match[1]),
+            start: position + sourceOffset, markup: markup + (caption?.[0] ?? ''),
             width: match[2] ? Number(match[2]) : 560,
             align: (match[3] as ImageAlignment | undefined) ?? 'center',
             addedAt: caption?.[1], caption: readCaption(caption?.[2]),
@@ -155,7 +156,9 @@ export function markdownText(markdown: BlockMarkdown) {
     if (node.type === 'text') return node.value
     if (node.type !== 'element') return ''
     if (node.tagName === 'note-image') return markdown.images[Number(node.properties.index)]?.alt || '图片'
-    if (node.tagName === 'note-video') return '本地视频'
+    if (node.tagName === 'note-video') {
+      return videoPlatformLabel(markdown.videos[Number(node.properties.index)]?.online?.platform ?? 'local')
+    }
     if (node.tagName === 'note-timestamp') return String(node.properties.markup)
     return node.children.map(text).join('')
   }
@@ -167,7 +170,7 @@ type MarkdownProps = {
   openPage: (title: string) => void
   openLink: (url: string) => void
   openBlock?: (id: number) => void
-  seekVideo?: (seconds: number) => void
+  seekVideo?: (seconds: number, end?: number) => void
 }
 
 function wikiText(text: string, openPage: MarkdownProps['openPage'], openBlock?: MarkdownProps['openBlock']): VNodeChild[] {
@@ -229,12 +232,15 @@ export const MarkdownContent: FunctionalComponent<MarkdownProps, Record<string, 
     if (tag === 'note-timestamp') {
       const markup = String(node.properties.markup)
       const seek = props.seekVideo
+      const start = Number(node.properties.seconds)
+      const end = node.properties.until === undefined ? undefined : Number(node.properties.until)
+      const label = formatRange({ start, end })
       return seek ? h('button', {
-        class: 'video-timestamp',
+        class: end === undefined ? 'video-timestamp' : 'video-timestamp video-range',
         type: 'button',
-        'aria-label': `跳转到 ${markup.slice(1, -1)}`,
-        onClick: (event: MouseEvent) => { event.stopPropagation(); seek(Number(node.properties.seconds)) },
-      }, markup.slice(1, -1)) : markup
+        'aria-label': end === undefined ? `跳转到 ${label}` : `播放片段 ${label}`,
+        onClick: (event: MouseEvent) => { event.stopPropagation(); seek(start, end) },
+      }, label) : markup
     }
     if (tag === 'note-image') {
       const image = props.markdown.images[Number(node.properties.index)]

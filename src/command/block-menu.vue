@@ -64,6 +64,7 @@ onMounted(async () => {
         <button type="button" @click="emit('action', 'delete')">删除选定块 <kbd>Delete</kbd></button>
       </div>
       <div class="group">
+        <button type="button" @click="emit('action', 'ai')">AI 梳理 <kbd>Ctrl + Shift + A</kbd></button>
         <button type="button" @click="emit('action', 'card')">制作闪卡</button>
         <button type="button" @click="emit('action', 'numbered')">切换编号列表</button>
         <button type="button" @click="emit('action', 'expand')">展开所有子块 <kbd>Ctrl + ↓</kbd></button>

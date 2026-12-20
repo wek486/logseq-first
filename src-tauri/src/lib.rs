@@ -1,53 +1,66 @@
+#[cfg(desktop)]
+mod ai;
+#[cfg(desktop)]
+mod catalog;
+#[cfg(desktop)]
+mod frame;
+#[cfg(desktop)]
 mod assets;
+#[cfg(mobile)]
+mod assets {
+    pub(crate) mod sha256;
+}
+#[cfg(desktop)]
+mod login;
+#[cfg(desktop)]
+mod mcp;
 mod notes;
 mod sqlite;
 #[cfg(desktop)]
 mod tray;
+#[cfg(desktop)]
+mod video_view;
 
 use tauri::Manager;
 
+/// 主窗口标签，登录窗口关闭时按它把事件发回主窗口。
+#[cfg(desktop)]
+pub(crate) const MAIN_WINDOW: &str = "main";
+
+#[cfg(desktop)]
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
-            let directory = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&directory)?;
-            app.manage(notes::Database::new(directory).map_err(std::io::Error::other)?);
-            app.manage(assets::video::VideoImports::default());
-            #[cfg(desktop)]
-            tray::install(app)?;
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            #[cfg(desktop)]
-            if window.label() == tray::MAIN_WINDOW
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
-            {
-                match window.hide() {
-                    Ok(()) => api.prevent_close(),
-                    Err(error) => eprintln!("Could not hide the main window: {error}"),
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            greet,
-            assets::save_asset,
-            assets::copy_clipboard_images,
-            assets::video::begin_video_import,
-            assets::video::append_video_import,
-            assets::video::finish_video_import,
-            assets::video::cancel_video_import,
-            assets::video::copy_clipboard_video,
+/// `--mcp-stdio` 模式：只做 MCP 转发，不打开窗口。
+#[cfg(desktop)]
+pub fn mcp_stdio() -> i32 {
+    mcp::stdio::run()
+}
+
+/// `--mcp-install` / `--mcp-uninstall` / `--mcp-clients`：把 logseq-first 接到本机的 AI 客户端。
+#[cfg(desktop)]
+pub fn mcp_install(command: &str, names: &[String]) -> i32 {
+    mcp::install::cli(command, names)
+}
+
+// Keep the mobile IPC allowlist limited to local note operations.
+macro_rules! note_handler {
+    ($($extra:tt)*) => {
+        tauri::generate_handler![
             notes::get_or_create_journal,
             notes::list_journals_before,
             notes::adjacent_journal,
+            notes::history::page_history,
+            notes::backup::backup_status,
+            notes::backup::backup_now,
+            notes::backup::backup_settings,
+            notes::backup::restore_backup,
+            notes::history::restore_version,
+            notes::lan::lan_sync,
             notes::find_pages,
+            notes::search::search_notes,
             notes::list_page_choices,
             notes::list_page_index,
             notes::graphs::list_workspace_graphs,
@@ -57,8 +70,6 @@ pub fn run() {
             notes::workspace::set_page_favorite,
             notes::workspace::move_page_to_trash,
             notes::workspace::restore_trashed_page,
-            notes::workspace::export_note_graph,
-            notes::workspace::import_note_pages,
             notes::open_page,
             notes::load_page,
             notes::touch_recent_page,
@@ -91,7 +102,106 @@ pub fn run() {
             notes::create_comment_thread,
             notes::list_comments,
             notes::reply_to_thread,
-        ])
+            $($extra)*
+        ]
+    };
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default().setup(|app| {
+        let directory = app.path().app_data_dir()?;
+        std::fs::create_dir_all(&directory)?;
+        app.manage(notes::Database::new(directory.clone()).map_err(std::io::Error::other)?);
+        notes::backup::start(app.handle().clone());
+        #[cfg(desktop)]
+        {
+            app.manage(assets::video::VideoImports::default());
+            app.manage(ai::AiRuns::default());
+            app.manage(mcp::McpServer::new(directory));
+            app.state::<mcp::McpServer>().restart(app.handle());
+            mcp::McpServer::watch(app.handle().clone());
+            app.manage(notes::lan::Lan::default());
+            tray::install(app)?;
+        }
+        Ok(())
+    });
+
+    #[cfg(target_os = "android")]
+    let builder = builder.invoke_handler(note_handler!(
+        notes::portable::prepare_portable_export,
+        notes::portable::import_portable_graph,
+    ));
+    #[cfg(target_os = "ios")]
+    let builder = builder.invoke_handler(note_handler!());
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if window.label() == tray::MAIN_WINDOW
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                match window.hide() {
+                    Ok(()) => api.prevent_close(),
+                    Err(error) => eprintln!("Could not hide the main window: {error}"),
+                }
+            }
+        })
+        .invoke_handler(note_handler!(
+            greet,
+            ai::ai_preview,
+            ai::ai_organize,
+            ai::ai_cancel,
+            ai::ai_insert_result,
+            ai::ai_set_key,
+            ai::ai_key_status,
+            ai::ai_test_provider,
+            mcp::mcp_status,
+            mcp::mcp_configure,
+            mcp::mcp_new_token,
+            mcp::mcp_clients,
+            mcp::mcp_connect,
+            mcp::mcp_disconnect,
+            assets::save_asset,
+            assets::copy_clipboard_images,
+            assets::video::begin_video_import,
+            assets::video::append_video_import,
+            assets::video::finish_video_import,
+            assets::video::cancel_video_import,
+            assets::video::copy_clipboard_video,
+            notes::lan::lan_start,
+            notes::lan::lan_stop,
+            notes::backup::open_backup_folder,
+            notes::workspace::export_note_graph,
+            notes::workspace::import_note_pages,
+            notes::video::list_video_anchors,
+            notes::courses::study_library,
+            notes::courses::save_course,
+            notes::courses::remove_course,
+            notes::courses::set_study,
+            notes::courses::lesson_notes,
+            notes::courses::add_lesson_note,
+            catalog::bilibili_catalog,
+            notes::subtitles::read_subtitles,
+            notes::subtitles::save_subtitles,
+            notes::courses::insert_study_items,
+            ai::generate_study_items,
+            frame::capture_video_frame,
+            notes::video::get_block_video,
+            notes::video::list_video_resources,
+            notes::video::save_video_progress,
+            notes::video::set_video_meta,
+            login::open_site_login,
+            video_view::open_video_view,
+            video_view::set_video_view_bounds,
+            video_view::set_video_view_visible,
+            video_view::close_video_view,
+            video_view::video_view_state,
+            video_view::video_view_control,
+            video_view::video_view_signals,
+        ));
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

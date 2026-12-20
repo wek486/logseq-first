@@ -1,0 +1,14 @@
+{
+  "identifier": "com.lenovo.logseqfirst",
+  "build": {
+    "beforeDevCommand": "npm run dev:mobile",
+    "beforeBuildCommand": "npm run build:mobile",
+    "frontendDist": "../dist-mobile"
+  },
+  "app": {
+    "security": {
+      "assetProtocol": { "enable": true, "scope": [] },
+      "capabilities": []
+    }
+  }
+}

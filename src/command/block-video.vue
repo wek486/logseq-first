@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import MediaCaption from './media-caption.vue'
 import type { ImageAlignment } from './block-markdown'
 import { useMediaResize } from './use-media-resize'
+import VideoPlayer from './video/video-player.vue'
+import FrameNote from './video/frame-note.vue'
+import { formatTimestamp } from './video/timestamp'
+import type { OnlineVideo } from './video/video-source'
 
 const props = defineProps<{
   src?: string
+  online?: OnlineVideo
+  playerKey?: number
+  graphId?: number
   width: number
   align: ImageAlignment
   addedAt?: string
@@ -18,6 +25,10 @@ const emit = defineEmits<{
   align: [align: ImageAlignment]
   caption: [text: string]
   copy: []
+  open: []
+  login: []
+  native: []
+  screenshot: [seconds: number, body: string]
   remove: []
 }>()
 
@@ -28,7 +39,17 @@ const captionEditor = ref<InstanceType<typeof MediaCaption>>()
 const menu = ref(false)
 const opensRight = ref(false)
 const opensUp = ref(false)
-const failed = ref(false)
+const failed = ref<string>()
+const player = ref<InstanceType<typeof VideoPlayer>>()
+const frameNote = ref<InstanceType<typeof FrameNote>>()
+const status = computed(() => {
+  if (!props.online) return
+  if (props.online.platform === 'bilibili') return 'B站外链播放器清晰度受限，高清和记录时间点请用应用内播放'
+  const state = player.value?.state
+  if (!state?.ready) return 'YouTube 播放器连接中…'
+  const time = state.currentTime === undefined ? '--:--' : formatTimestamp(state.currentTime)
+  return state.duration ? `${time} / ${formatTimestamp(state.duration)}` : time
+})
 const { resize, displayWidth, startResize, moveResize, stopResize, nudgeResize } = useMediaResize(
   row, frame, () => props.width, () => props.disabled, (width) => emit('resize', width),
 )
@@ -38,7 +59,7 @@ const alignments = [
   { value: 'right', label: '右对齐' },
 ] as const
 
-watch(() => props.src, () => { failed.value = false })
+watch(() => [props.src, props.online], () => { failed.value = undefined })
 
 function showMenu() {
   if (props.disabled) return
@@ -64,9 +85,10 @@ function blurMenu(event: FocusEvent) {
   <span ref="row" class="video-row" :data-align="align">
     <span ref="frame" class="video-frame" :class="{ resizing: resize, 'pointer-blocked': resize || blockDragging }"
       :style="{ width: `${displayWidth}px` }" @click.stop>
-      <video class="video-player" :src="src" controls preload="metadata" playsinline
-        aria-label="本地视频播放器" @error="failed = true" />
-      <span v-if="failed" class="video-error" role="status">无法播放此视频。可尝试 MP4（H.264）或 WebM。</span>
+      <VideoPlayer ref="player" class="video-player" :src="src" :online="online" :player-key="playerKey" :graph-id="graphId"
+        @error="failed = $event" />
+      <FrameNote v-if="!online" ref="frameNote" @note="(at, body) => emit('screenshot',at,body)" @error="failed=$event" />
+      <span v-if="failed" class="video-error" role="status">{{ failed }}</span>
       <span class="video-tools" :class="{ 'menu-open': menu }" @focusout="blurMenu"
         @pointerenter="$event.pointerType === 'mouse' && showMenu()" @pointerleave="leaveMenu"
         @keydown.esc.stop.prevent="menu = false; button?.focus()">
@@ -79,6 +101,12 @@ function blurMenu(event: FocusEvent) {
           <button v-for="option in alignments" :key="option.value" type="button" :disabled="disabled"
             :aria-pressed="align === option.value" @click="menu = false; emit('align', option.value)">{{ option.label }}</button>
           <button type="button" :disabled="disabled" @click="menu = false; emit('copy')">复制链接</button>
+          <button v-if="!online" type="button" :disabled="disabled" @click="menu = false; frameNote?.capture(0,player?.player?.element)">截图笔记</button>
+          <button v-if="online" type="button" :disabled="disabled" @click="menu = false; emit('open')">在浏览器播放</button>
+          <button v-if="online" type="button" :disabled="disabled" @click="menu = false; emit('native')">在应用内播放</button>
+          <button v-if="online" type="button" :disabled="disabled" @click="menu = false; emit('login')">
+            {{ online.platform === 'bilibili' ? '登录 B站（看高清）' : '登录 YouTube' }}
+          </button>
           <button type="button" :disabled="disabled" @click="menu = false; captionEditor?.editCaption()">
             {{ captionEditor?.visibleCaption ? '编辑说明' : '添加说明' }}
           </button>
@@ -94,6 +122,13 @@ function blurMenu(event: FocusEvent) {
         @keydown.right.stop.prevent="nudgeResize(16)" @keydown.up.stop.prevent="nudgeResize(16)">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 12 8-8M8 12l4-4"/></svg>
       </button>
+    </span>
+    <span v-if="status" class="video-status">
+      <span role="status" aria-live="off">{{ status }}</span>
+      <button v-if="online?.platform === 'bilibili'" type="button" class="video-native" :disabled="disabled"
+        title="在应用内打开 B站完整视频页，使用登录后的清晰度和倍速" @click.stop="emit('native')">在应用内播放</button>
+      <button v-else-if="online" type="button" class="video-native" :disabled="disabled"
+        title="用系统浏览器打开" @click.stop="emit('open')">在浏览器播放</button>
     </span>
     <MediaCaption ref="captionEditor" label="视频" :added-at="addedAt" :caption="caption" :align="align"
       :disabled="disabled" @change="emit('caption', $event)" />
@@ -113,7 +148,25 @@ function blurMenu(event: FocusEvent) {
   background: #041519;
   color: #edf7f8;
 }
-.video-player { display: block; width: 100%; height: 100%; border-radius: inherit; object-fit: contain; }
+.video-player { display: block; width: 100%; height: 100%; border-radius: inherit; }
+.video-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 3px;
+  color: #99bbc3;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+.video-native {
+  padding: 1px 8px;
+  border: 1px solid #63858c;
+  border-radius: 5px;
+  background: #153f48;
+  color: #edf7f8;
+}
+.video-native:hover:not(:disabled) { background: var(--hover); }
 .pointer-blocked .video-player { pointer-events: none; }
 .video-error {
   position: absolute;

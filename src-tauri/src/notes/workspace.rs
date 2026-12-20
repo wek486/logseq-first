@@ -56,9 +56,11 @@ pub fn restore_trashed_page(database: State<Database>, id: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
 #[derive(Serialize)]
 pub struct ExportPage { page: Page, blocks: Vec<Block> }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn export_note_graph(database: State<Database>) -> Result<Vec<ExportPage>> {
     let db = database.open()?;
@@ -72,9 +74,10 @@ pub struct ImportBlock { depth: usize, content: String }
 #[derive(serde::Deserialize)]
 pub struct ImportPage { title: String, journal_day: Option<String>, blocks: Vec<ImportBlock> }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn import_note_pages(database: State<Database>, pages: Vec<ImportPage>, day: String) -> Result<usize> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| import_pages(&db, pages, &day))
 }
 

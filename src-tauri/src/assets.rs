@@ -1,5 +1,5 @@
 mod clipboard;
-mod sha256;
+pub(crate) mod sha256;
 pub mod video;
 
 use crate::notes::Database;

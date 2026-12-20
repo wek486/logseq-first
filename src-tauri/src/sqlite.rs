@@ -7,8 +7,12 @@ use std::{
 type Handle = *mut c_void;
 pub type Result<T> = std::result::Result<T, String>;
 
+// Pull in the bundled SQLite symbols for the C bindings below.
+#[cfg(mobile)]
+use libsqlite3_sys as _;
+
 #[cfg_attr(windows, link(name = "winsqlite3"))]
-#[cfg_attr(not(windows), link(name = "sqlite3"))]
+#[cfg_attr(all(desktop, not(windows)), link(name = "sqlite3"))]
 unsafe extern "C" {
     fn sqlite3_open(filename: *const c_char, db: *mut Handle) -> c_int;
     fn sqlite3_close(db: Handle) -> c_int;

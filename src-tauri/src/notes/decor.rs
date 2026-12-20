@@ -93,7 +93,7 @@ pub fn find_block_page(database: State<Database>, id: i64) -> Result<Option<i64>
 
 #[tauri::command]
 pub fn delete_block_subtrees(database: State<Database>, page_id: i64, ids: Vec<i64>) -> Result<()> {
-    let db = database.open()?;
+    let db = database.edit()?;
     db.transaction(|| delete_subtrees(&db, page_id, &ids))
 }
 

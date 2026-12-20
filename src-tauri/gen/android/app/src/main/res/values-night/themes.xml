@@ -1,0 +1,6 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. -->
+    <style name="Theme.logseq_first" parent="Theme.Material3.Light.NoActionBar">
+        <item name="android:windowBackground">#FAFBF9</item>
+    </style>
+</resources>

@@ -2,10 +2,12 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { appDataDir, sep } from '@tauri-apps/api/path'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { listen } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import BlockImage from './block-image.vue'
 import BlockVideo from './block-video.vue'
+import BlockEditor, { type BlockEditorHandle } from './block-editor.vue'
 import { imageMarkup, isLocalImage, MarkdownContent, markdownText, parseBlockMarkdown, videoMarkup,
   type BlockMarkdown, type ImageLayout, type ImagePart, type VideoPart } from './block-markdown'
 import ImageViewer from './image-viewer.vue'
@@ -15,6 +17,7 @@ import TaskTimingEditor from './task-timing.vue'
 import { countdown, deadlineInput, type TaskTiming } from './task-clock'
 import { formatJournalTitle, localDay } from './journal-date'
 import Layout from './layout.vue'
+import WorkspaceSearch from './workspace-search.vue'
 import WorkspaceHelp from './workspace-help.vue'
 import WorkspaceDialog from './workspace-dialog.vue'
 import BlockMenu from './block-menu.vue'
@@ -23,6 +26,14 @@ import { emptyBlockDecor, emptyPageDecor, type BlockDecor, type PageDecor } from
 import { downloadText, flattenPage, pageHtml, pageMarkdown, transferFormat, type TransferPage } from './note-transfer'
 import { defaults, loadPreferences, preferencesKey, readPreferences, type Preferences } from './workspace-preferences'
 import PageIndex from './page-index.vue'
+import VideoPlayer from './video/video-player.vue'
+import StudyCenter from './video/study-center.vue'
+import NativePlayerDock from './video/native-player-dock.vue'
+import AiPanel, { type AiScope } from './ai/ai-panel.vue'
+import { anchorMarkup, leadingTimestamp } from './video/timestamp'
+import type { OnlineVideo } from './video/video-source'
+import { findPlayer } from './video/player-adapter'
+import { onlineVideoFromUrl, onlineVideoPage, type VideoNote } from './video/video-source'
 
 type Marker = 'TODO' | 'DOING' | 'DONE' | null
 type Page = { id: number; title: string; journal_day: string | null }
@@ -51,7 +62,7 @@ type Task = Reference & TaskTiming & {
 type TaskAlert = { id: number; page_id: number; content: string; deadline_at: number; reminder_minutes: number | null; failed: boolean }
 type ReviewQueue = { blocks: Block[]; remaining: number; reviewed: number }
 type View = { kind: 'journals' } | { kind: 'page'; id: number } | { kind: 'pages' } | { kind: 'tasks' }
-  | { kind: 'graph' } | { kind: 'placeholder'; label: string }
+  | { kind: 'graph' } | { kind: 'study' } | { kind: 'placeholder'; label: string }
 type MediaTarget = { pageId: number; blockId?: number; range?: { start: number; end: number } }
 const videoChunkSize = 4 * 1024 * 1024
 
@@ -136,11 +147,12 @@ const ready = ref(false)
 const error = ref('')
 const notice = ref('')
 const searchOpen = ref(false)
-const searchInput = ref<HTMLInputElement>()
-const query = ref('')
+const searchPanel = ref<InstanceType<typeof WorkspaceSearch>>()
 const pages = ref<PageIndexEntry[]>([])
 const layout = ref<InstanceType<typeof Layout>>()
 const preview = ref<Note>()
+const aiScope = ref<AiScope>()
+const aiSettingsRequest = ref(0)
 const previewFold = ref(new Map<number, boolean>())
 const lastGraphPage = ref<number>()
 const graphCollapsed = ref(false)
@@ -148,8 +160,7 @@ const graphPageId = computed(() => view.value.kind === 'page' ? view.value.id
   : preview.value?.page.id ?? lastGraphPage.value ?? todayId.value)
 const recentPages = ref<Page[]>([])
 const recentItems = computed(() => recentPages.value.map((page) => ({ id: page.id, title: pageHeading(page) })))
-const pageResults = ref<Page[]>([])
-const editor = ref<HTMLTextAreaElement>()
+const editor = ref<BlockEditorHandle>()
 const assetDirectory = ref('')
 const imageViewer = ref<{ images: { src: string; alt: string }[]; index: number }>()
 const markdownCache = new WeakMap<Block, BlockMarkdown>()
@@ -180,11 +191,16 @@ let saving: Promise<void> | undefined
 type TrayAction = 'tray-today' | 'tray-tasks' | 'tray-search' | 'tray-exit'
 const pendingTrayAction = ref<TrayAction>()
 let unlistenTrayAction: (() => void) | undefined
+let unlistenNotesChanged: (() => void) | undefined
+const lanRefresh = ref(false)
+const lanListeners: (() => void)[] = []
+const externalPages = new Set<number>()
 let disposed = false
 
 const activeNav = computed(() => {
   if (view.value.kind === 'journals' || (view.value.kind === 'page' && notes.value[0]?.page.journal_day)) return '日志'
   if (view.value.kind === 'tasks') return '任务'
+  if (view.value.kind === 'study') return '学习中心'
   if (view.value.kind === 'graph') return '图谱视角'
   if (view.value.kind === 'placeholder') return view.value.label
   return '页面'
@@ -664,6 +680,10 @@ function applyBlockAction(blocks: Block[], action: string, value?: string | numb
     openPreview(first.page_id, first.id)
     return
   }
+  if (action === 'ai') {
+    openAi(blocks)
+    return
+  }
   if (action === 'expand' || action === 'collapse') {
     foldSubtrees(blocks, action === 'collapse')
     return
@@ -711,6 +731,67 @@ function applyBlockAction(blocks: Block[], action: string, value?: string | numb
       for (const { id, decor } of updates) decorations.value.blocks[id] = decor
     }
   })
+}
+
+/** 打开 AI 梳理面板。没有传块时梳理当前页面。 */
+function openAi(blocks: Block[] = []) {
+  const pageId = blocks[0]?.page_id ?? currentMenuPage.value?.id
+  const note = notes.value.find(({ page }) => page.id === pageId) ?? (preview.value?.page.id === pageId ? preview.value : undefined)
+  if (pageId === undefined || !note) return
+  const chosen = new Set(blocks.filter(block => block.page_id === pageId).map(({ id }) => id))
+  const byId = new Map(note.blocks.map(block => [block.id, block]))
+  const isTop = (block: Block) => {
+    for (let parent = block.parent_id; parent !== null; parent = byId.get(parent)?.parent_id ?? null)
+      if (chosen.has(parent)) return false
+    return true
+  }
+  const rows = outlines.value.find(item => item.page.id === pageId)?.rows.map(({ block }) => block) ?? note.blocks
+  const tops = rows.filter(block => chosen.has(block.id) && isTop(block))
+  aiScope.value = { pageId, pageTitle: note.page.title, blockIds: [...chosen], anchorId: tops[tops.length - 1]?.id }
+  layout.value?.showAi()
+}
+
+function afterAiInsert(pageId: number, rootId: number, newPage: boolean) {
+  void run(async () => {
+    await finishEdit()
+    const decor = { ...emptyBlockDecor, reactions: [], icon: '💡' }
+    await invoke('set_block_decor', { updates: [{ id: rootId, decor }] })
+    decorations.value.blocks[rootId] = decor
+    if (newPage) {
+      await navigate({ kind: 'page', id: pageId }, { track: true })
+      await refreshPageMenus().catch(report)
+    } else {
+      const refreshed = await invoke<Note>('load_page', { pageId })
+      const index = notes.value.findIndex(({ page }) => page.id === pageId)
+      if (index >= 0) notes.value[index] = refreshed
+      if (preview.value?.page.id === pageId) preview.value = refreshed
+    }
+    await refreshReviewCount()
+    notice.value = '已写入 AI 梳理结果'
+  })
+}
+
+/** 外部 AI 通过 MCP 写入后刷新打开着的页面；正在编辑的页面等编辑结束再刷新。 */
+async function refreshExternalPages() {
+  if (!externalPages.size || busy.value) return
+  const editingPage = editing.value === undefined ? undefined
+    : notes.value.find(({ blocks }) => blocks.some(block => block.id === editing.value))?.page.id
+  const pageIds = [...externalPages].filter(id => id !== editingPage)
+  if (!pageIds.length) return
+  for (const id of pageIds) externalPages.delete(id)
+  try {
+    for (const pageId of pageIds) {
+      const index = notes.value.findIndex(({ page }) => page.id === pageId)
+      const shown = index >= 0 || preview.value?.page.id === pageId
+      if (!shown) continue
+      const refreshed = await invoke<Note>('load_page', { pageId })
+      if (index >= 0) notes.value[index] = refreshed
+      if (preview.value?.page.id === pageId) preview.value = refreshed
+    }
+    await loadDecor(pageIds)
+    await Promise.all([refreshPageMenus(), refreshReviewCount()])
+    notice.value = '外部 AI 写入了笔记，已刷新'
+  } catch (cause) { report(cause) }
 }
 
 function chooseBlockMenu(action: string, value?: string | number | null) {
@@ -889,16 +970,15 @@ function blockMarkdown(block: Block) {
   return markdown
 }
 
-async function focusBlock(id: number, cursor = draft.value.length) {
+async function focusBlock(id: number, cursor = draft.value.length, point?: { x: number; y: number }) {
   await nextTick()
-  const field = document.querySelector<HTMLTextAreaElement>(`textarea[data-block="${id}"]`)
-  if (!field) return
-  field.focus()
-  field.setSelectionRange(cursor, cursor)
-  resizeEditor(field)
+  const field = editor.value
+  if (!field || field.blockId !== id) return
+  field.focus(cursor, point)
 }
 
-async function edit(block: Block) {
+/** point 是点击渲染内容时的位置：编辑器和渲染样式排版一致，光标直接落在点击处。 */
+async function edit(block: Block, point?: { x: number; y: number }) {
   const markdown = blockMarkdown(block)
   if (markdown.images.length || markdown.videos.length) return
   selection.value = undefined
@@ -909,30 +989,23 @@ async function edit(block: Block) {
   await finishEdit()
   editing.value = block.id
   draft.value = block.content
-  await focusBlock(block.id)
-}
-
-function resizeEditor(field = editor.value) {
-  if (!field) return
-  field.style.height = '0'
-  field.style.height = `${field.scrollHeight}px`
+  await focusBlock(block.id, undefined, point)
 }
 
 function updateCompletion() {
   const field = editor.value
   if (!field) return
-  const end = field.selectionStart
-  const match = field.value.slice(0, end).match(
+  const { start: selectionStart, end } = field.selection()
+  const match = field.text().slice(0, end).match(
     /(?:#?\[\[([^\[\]\n]*)|(?<![\p{L}\p{M}\p{N}_/#])#([\p{L}\p{M}\p{N}_-]*))$/u,
   )
-  completion.value = match && field.selectionEnd === end
+  completion.value = match && selectionStart === end
     ? { start: end - match[0].length, end,
         tag: match[0].startsWith('#'), query: match[1] ?? match[2] ?? '' }
     : undefined
 }
 
 function changeDraft() {
-  resizeEditor()
   updateCompletion()
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => void saveDraft().catch(report), 250)
@@ -953,20 +1026,33 @@ function mediaDropTarget(event: DragEvent): MediaTarget | undefined {
   if (!page) return outlines.value.length === 1 ? { pageId: outlines.value[0].page.id } : undefined
   const row = event.target.closest<HTMLElement>('[data-block-row]')
   const blockId = row ? Number(row.dataset.blockRow) : undefined
-  const field = event.target
-  const range = field instanceof HTMLTextAreaElement && blockId === editing.value
-    ? { start: field.selectionStart, end: field.selectionEnd }
+  const field = editor.value
+  const range = field && blockId === editing.value && event.target.closest('.block-editor')
+    ? field.selection()
     : undefined
   return { pageId: Number(page.dataset.mediaPage), blockId, range }
 }
 
 function pasteMedia(event: ClipboardEvent) {
-  const field = event.currentTarget
+  const field = editor.value
   const clipboard = event.clipboardData
-  if (!(field instanceof HTMLTextAreaElement) || !clipboard) return
+  if (!field || !clipboard) return
   const block = editing.value === undefined ? undefined : currentBlock(editing.value)
   if (!block) return
   const clipboardFiles = Array.from(clipboard.files)
+  // 在空块里粘贴 B 站或 YouTube 视频链接时，直接转换成可播放的视频块；块里已有文字时保持普通粘贴。
+  const videoLink = clipboardFiles.length ? undefined : onlineVideoFromUrl(clipboard.getData('text/plain'))
+  if (videoLink && !field.text().trim()) {
+    event.preventDefault()
+    const id = block.id
+    void run(async () => {
+      if (editing.value !== id) return
+      draft.value = videoMarkup(videoLink.path, undefined, undefined, { addedAt: new Date().toISOString() })
+      await saveDraft()
+      closeEditor()
+    })
+    return
+  }
   const files = (clipboardFiles.length ? clipboardFiles : Array.from(clipboard.items).flatMap((item) => {
     const file = item.kind === 'file' ? item.getAsFile() : null
     return file ? [file] : []
@@ -977,7 +1063,7 @@ function pasteMedia(event: ClipboardEvent) {
   event.preventDefault()
   importMedia(files, {
     pageId: block.page_id, blockId: block.id,
-    range: { start: field.selectionStart, end: field.selectionEnd },
+    range: field.selection(),
   }, true)
 }
 
@@ -1093,10 +1179,92 @@ function updateBlockVideo(block: Block, video: VideoPart, width?: number, align 
   })
 }
 
-function copyVideoLink(path: string) {
+function copyVideoLink(video: VideoPart) {
   void run(async () => {
-    await navigator.clipboard.writeText(path)
+    await navigator.clipboard.writeText(video.online ? onlineVideoPage(video.online) : video.path)
     notice.value = '已复制视频链接'
+  })
+}
+
+function openOnlineVideo(video: VideoPart) {
+  if (video.online) openMarkdownLink(onlineVideoPage(video.online))
+}
+
+// 内嵌原生播放器（带登录 Cookie）。同一时间只有一个，时间戳跳转优先控制它。
+const nativeVideo = ref<{ blockId: number; online: OnlineVideo; start?: number; videoId?: number }>()
+const nativeDock = ref<InstanceType<typeof NativePlayerDock>>()
+
+function closeNativeVideo() {
+  nativeVideo.value = undefined
+}
+
+async function showNative(blockId: number, online: OnlineVideo, start?: number) {
+  const resource = await invoke<{ id: number; progress_ms: number | null; external_id: string; part: number } | null>('get_block_video', { blockId })
+  const matched = resource?.external_id === online.id && resource.part === online.part ? resource : undefined
+  nativeVideo.value = { blockId, online, videoId: matched?.id, start: start ?? (matched?.progress_ms ?? 0) / 1000 }
+}
+
+function openNativeVideo(block: Block, video: VideoPart) {
+  const online = video.online
+  if (online) void run(() => showNative(block.id, online))
+}
+
+function addTimestampNote(blockId: number, seconds: number) {
+  void run(async () => {
+    const video = currentBlock(blockId)
+    if (!video) throw new Error('找不到视频所在的块')
+    await addBlock(video.page_id, undefined, video.id)
+    const markup = anchorMarkup({ start: Math.floor(seconds) })
+    draft.value = markup
+    if (editing.value !== undefined) await focusBlock(editing.value, markup.length)
+    changeDraft()
+  })
+}
+
+/** 视频块的直接子块里，以时间戳开头的笔记。 */
+function timestampChildren(videoId: number) {
+  const video = currentBlock(videoId)
+  const blocks = notes.value.find(({ page }) => page.id === video?.page_id)?.blocks ?? []
+  return blocks
+    .filter((block) => block.parent_id === videoId)
+    .sort((a, b) => a.position - b.position)
+    .flatMap((block): VideoNote[] => {
+      const body = taskText(block.content)
+      const stamp = leadingTimestamp(body)
+      return stamp ? [{ id: block.id, start: stamp.start, end: stamp.end, text: body.slice(stamp.markup.length).trim() }] : []
+    })
+}
+
+const nativeNotes = computed(() => nativeVideo.value ? timestampChildren(nativeVideo.value.blockId) : [])
+const savingVideoNote = ref(false)
+
+/** 全屏播放时在右侧写的笔记：存成视频块的子块，按时间顺序插在对应位置。 */
+async function saveVideoNote(videoId: number, seconds: number, text: string) {
+  if (savingVideoNote.value) return
+  savingVideoNote.value = true
+  try {
+    const video = currentBlock(videoId)
+    if (!video) throw new Error('找不到视频所在的块')
+    const before = timestampChildren(videoId).filter((note) => note.start <= seconds).pop()
+    const created = await invoke<Block>('create_block', {
+      pageId: video.page_id, afterId: before?.id ?? null, parentId: before ? null : videoId,
+    })
+    const content = `${anchorMarkup({ start: seconds })} ${text}`
+    replaceBlock(await invoke<Block>('update_block', { ...created, content, day: localDay() }))
+    if (video.collapsed) replaceBlock(await invoke<Block>('update_block', { ...video, collapsed: false }))
+  } catch (cause) {
+    report(cause)
+  } finally {
+    savingVideoNote.value = false
+  }
+}
+
+function loginVideoSite(video: VideoPart) {
+  const site = video.online?.platform
+  if (!site) return
+  void run(async () => {
+    await invoke('open_site_login', { siteName: site })
+    notice.value = '在新窗口登录后关闭它，视频会自动重新加载'
   })
 }
 
@@ -1114,12 +1282,25 @@ function videoAncestor(block: Block) {
 function seekVideo(block: Block, seconds: number) {
   void run(async () => {
     const parent = videoAncestor(block)
-    const player = parent && document.querySelector<HTMLVideoElement>(`[data-block-row="${parent.id}"] .video-player`)
+    if (parent && nativeVideo.value?.blockId === parent.id && nativeDock.value) {
+      await nativeDock.value.seek(seconds)
+      return
+    }
+    const online = parent && blockMarkdown(parent).videos[0]?.online
+    // B站外链播放器锁清晰度，默认在应用内面板（完整视频页，带登录）里从这个时间点开始播
+    if (parent && online?.platform === 'bilibili') {
+      await showNative(parent.id, online, seconds)
+      return
+    }
+    const player = parent && findPlayer(parent.id)
+    // YouTube 嵌入播放器可直接控制；页面上没有展开时退回系统浏览器
+    if (!player && online) {
+      openMarkdownLink(onlineVideoPage(online, seconds))
+      return
+    }
     if (!player) throw new Error('请在页面中展开对应的视频')
-    if (!Number.isFinite(player.duration)) throw new Error('视频进度还未加载，请稍后再试')
-    if (seconds > player.duration) throw new Error('时间戳超过了视频时长')
-    player.currentTime = seconds
-    player.scrollIntoView({ block: 'nearest' })
+    player.seekTo(seconds, true)
+    player.element.scrollIntoView({ block: 'nearest' })
   })
 }
 
@@ -1227,7 +1408,7 @@ async function load(target: View) {
   if (target.kind === 'tasks') tasks.value = await invoke<Task[]>('list_tasks')
   if (target.kind === 'page') lastGraphPage.value = target.id
   if (preview.value) {
-    preview.value = notes.value.find(({ page }) => page.id === preview.value?.page.id) ?? preview.value
+    preview.value = loaded.find(({ page }) => page.id === preview.value?.page.id) ?? preview.value
   }
   notes.value = loaded
   await loadDecor([...loaded.map(({ page }) => page.id), ...(preview.value ? [preview.value.page.id] : [])], true)
@@ -1276,12 +1457,31 @@ function syncCustomStyle(css: string) {
 }
 
 function openWorkspaceAction(action: string) {
+  if (action === 'AI 梳理本页') { openAi(); return }
+  if (action === 'AI 设置') { aiSettingsRequest.value += 1; layout.value?.showAi(); return }
   if (busy.value) return
   const page = currentMenuPage.value
   menuPage.value = page
   menuMessage.value = ''
   menuFailure.value = ''
+  if (action === '页面历史' || action === '备份与恢复') {
+    void run(async () => {
+      await finishEdit()
+      menuAction.value = action
+    })
+    return
+  }
   menuAction.value = action
+}
+
+function afterVersionRestore(id: number) {
+  menuAction.value = undefined
+  void run(async () => {
+    preview.value = undefined
+    await navigate({ kind: 'page', id })
+    await Promise.all([refreshReviewCount(), refreshPageMenus()])
+    notice.value = '已恢复页面，恢复前的内容可在页面历史中查看。'
+  })
 }
 
 async function refreshWorkspaceGraphs() {
@@ -1409,6 +1609,7 @@ function removeRecentPage(pageId: number) {
 
 async function navigate(target: View, { index, track = false }: { index?: number; track?: boolean } = {}) {
   await finishEdit()
+  if (target.kind === 'study') closeNativeVideo()
   await load(target)
   closeReview()
   if (target.kind !== 'tasks') taskFormOpen.value = false
@@ -1448,6 +1649,7 @@ function navigateFromSidebar(label: string) {
     return
   }
   const target: View = label === '日志' ? { kind: 'journals' }
+    : label === '学习中心' ? { kind: 'study' }
     : label === '页面' ? { kind: 'pages' }
       : label === '任务' ? { kind: 'tasks' }
         : label === '图谱视角' ? { kind: 'graph' } : { kind: 'placeholder', label }
@@ -1515,25 +1717,15 @@ function loadOlder() {
 async function openSearch() {
   await run(async () => {
     await finishEdit()
-    query.value = ''
     searchOpen.value = true
     await nextTick()
-    searchInput.value?.focus()
+    searchPanel.value?.focus()
   })
 }
 
-watch([searchOpen, query], async ([open, value], _, onCleanup) => {
-  let stale = false
-  onCleanup(() => { stale = true })
-  pageResults.value = []
-  if (!open) return
-  try {
-    const result = await invoke<Page[]>('find_pages', { query: value })
-    if (!stale) pageResults.value = result
-  } catch (cause) {
-    if (!stale) report(cause)
-  }
-})
+function openSearchBlock(pageId: number, blockId: number) {
+  void run(() => locateBlock(pageId, blockId))
+}
 
 function openReference(entry: Reference) {
   void run(async () => {
@@ -1863,6 +2055,7 @@ function exitStudyView() {
 }
 
 function shortcuts(event: KeyboardEvent) {
+  if (event.target instanceof HTMLElement && event.target.closest('dialog[aria-labelledby="course-heading"]')) return
   if (event.isComposing || event.defaultPrevented || !ready.value || imageViewer.value || taskAlert.value || menuAction.value) return
   const primary = event.ctrlKey || event.metaKey
   const key = event.key.toLowerCase()
@@ -1896,6 +2089,7 @@ function shortcuts(event: KeyboardEvent) {
     && !window.getSelection()?.toString()) {
     applyBlockAction(selectedRows.value.map(row => row.block), key === 'delete' ? 'delete' : 'cut')
   }
+  else if (primary && event.shiftKey && key === 'a' && !searchOpen.value) openAi(selectedRows.value.map(row => row.block))
   else if (primary && key === 'j') navigateFromSidebar('日志')
   else if (primary && key === 'k') void openSearch()
   else if (primary && event.shiftKey && key === 't') navigateFromSidebar('任务')
@@ -1945,8 +2139,35 @@ onMounted(() => {
     if (disposed) unlisten()
     else unlistenTrayAction = unlisten
   }).catch(report)
+  void listen<{ pageIds: number[] }>('notes-changed', ({ payload }) => {
+    for (const id of payload.pageIds) externalPages.add(id)
+    void refreshExternalPages()
+  }).then((unlisten) => {
+    if (disposed) unlisten()
+    else unlistenNotesChanged = unlisten
+  }).catch(report)
+  for (const event of ['lan-synced', 'lan-error']) {
+    void listen(event, () => { lanRefresh.value = true }).then(off => {
+      if (disposed) off()
+      else lanListeners.push(off)
+    }).catch(report)
+  }
   void start()
 })
+// 即使连接中断，已有部分页面可能成功写入。等待编辑、表单和评论完成，再重读当前视图。
+watch([lanRefresh, ready, busy, editing, taskFormOpen, cardFormOpen, discussion], () => {
+  if (!lanRefresh.value || !ready.value || busy.value || editing.value !== undefined
+    || taskFormOpen.value || cardFormOpen.value || discussion.value) return
+  lanRefresh.value = false
+  void run(async () => {
+    if (preview.value) preview.value = await invoke<Note>('load_page', { pageId: preview.value.page.id })
+    await load(view.value)
+    if (reviewOpen.value) await loadReview()
+    await Promise.all([refreshReviewCount(), refreshPageMenus(), refreshRecentPages()])
+    notice.value = '已重新读取本机图谱'
+  })
+})
+watch([busy, editing], () => { void refreshExternalPages() })
 watch([pendingTrayAction, busy, ready], async ([action, isBusy, isReady]) => {
   if (!action || isBusy || (!isReady && action !== 'tray-exit')) return
   pendingTrayAction.value = undefined
@@ -1986,6 +2207,8 @@ onUnmounted(() => {
   customStyle?.remove()
   disposed = true
   unlistenTrayAction?.()
+  unlistenNotesChanged?.()
+  lanListeners.forEach(off => off())
   observer?.disconnect()
   window.removeEventListener('focus', checkDayRollover)
   window.removeEventListener('focus', checkTaskAlerts)
@@ -2053,7 +2276,8 @@ onUnmounted(() => {
                   <img v-if="imageSource(image.path)" :src="imageSource(image.path)" :alt="image.alt" loading="lazy" />
                 </template>
                 <template #video="{ video }">
-                  <video v-if="assetSource(video.path)" :src="assetSource(video.path)" controls preload="metadata" />
+                  <VideoPlayer v-if="video.online || assetSource(video.path)" class="preview-video"
+                    :src="video.online ? undefined : assetSource(video.path)" :online="video.online" />
                 </template>
               </MarkdownContent>
             </div>
@@ -2067,13 +2291,16 @@ onUnmounted(() => {
         </button>
       </nav>
       <WorkspaceHelp v-if="activeTab === '帮助'" />
+      <AiPanel v-show="activeTab === 'AI'" :scope="aiScope" :settings-request="aiSettingsRequest"
+        :current-page="currentMenuPage" @inserted="afterAiInsert" />
     </template>
 
-    <div class="notes" :class="{ 'single-note-drop': outlines.length === 1, 'page-index-content': view.kind === 'pages',
+    <div class="notes" :class="{ 'single-note-drop': outlines.length === 1, 'page-index-content': view.kind === 'pages' || view.kind === 'study',
       'graph-content': view.kind === 'graph' }"
       @dragstart="startDrag" @dragover.capture="dragOver" @dragleave="dragLeave"
       @drop.capture="dropBlock" @dragend="endDrag">
       <WorkspaceDialog :action="menuAction" :page="menuPage" :favorite="isFavorite(menuPage)"
+        @version-restored="afterVersionRestore"
         :trash="trash" :preferences="preferences" :busy="busy" :message="menuMessage" :failure="menuFailure"
         :graphs="workspaceGraphs" :graph-id="graphId"
         @close="menuAction = undefined" @confirm="confirmWorkspaceAction" @restore="restorePage"
@@ -2093,6 +2320,11 @@ onUnmounted(() => {
           </div>
         </template>
       </dialog>
+      <NativePlayerDock v-if="nativeVideo" ref="nativeDock" :key="nativeVideo.blockId" :online="nativeVideo.online"
+        :start="nativeVideo.start" :video-id="nativeVideo.videoId" :graph-id="graphId" @close="closeNativeVideo" @error="report"
+        :notes="nativeNotes" :saving="savingVideoNote"
+        @record="addTimestampNote(nativeVideo.blockId, $event)"
+        @note="(seconds, text) => nativeVideo && saveVideoNote(nativeVideo.blockId, seconds, text)" />
       <ImageViewer v-if="imageViewer" :images="imageViewer.images" :start-index="imageViewer.index"
         @close="imageViewer = undefined" />
       <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -2102,20 +2334,8 @@ onUnmounted(() => {
         <button v-else type="button" @click="start">重试</button>
       </template>
 
-      <section v-if="searchOpen" class="search-panel" aria-label="搜索页面">
-        <form class="actions" @submit.prevent="openByTitle(query || pageResults[0]?.title || '')">
-          <input ref="searchInput" v-model="query" aria-label="搜索页面" placeholder="输入页面名称" />
-          <button type="button" @click="searchOpen = false">关闭</button>
-        </form>
-        <ul class="results">
-          <li v-for="page in pageResults" :key="page.id">
-            <button type="button" @click="openPage(page.id)">{{ page.title }}</button>
-          </li>
-          <li v-if="query.trim() && !pageResults.some((page) => page.title.toLowerCase() === query.trim().toLowerCase())">
-            <button type="button" @click="openByTitle(query)">创建「{{ query.trim() }}」</button>
-          </li>
-        </ul>
-      </section>
+      <WorkspaceSearch v-if="searchOpen" ref="searchPanel" :key="graphId"
+        @close="searchOpen = false" @page="openPage" @block="openSearchBlock" @create="openByTitle" />
 
       <template v-if="ready">
         <div v-if="!blockFocus && view.kind === 'page' && notes[0]?.page.journal_day" class="actions journal-nav" aria-label="日志导航">
@@ -2155,6 +2375,7 @@ onUnmounted(() => {
             <button type="button" :disabled="busy" @click="copySelection">复制</button>
             <button type="button" :disabled="busy" @click="setSelectionMarker('TODO')">设为待办</button>
             <button type="button" :disabled="busy" @click="setSelectionMarker('DONE')">标记完成</button>
+            <button type="button" :disabled="busy" @click="openAi(selectedRows.map(({ block }) => block))">AI 梳理</button>
             <button type="button" :disabled="busy" @click="startDiscussion">添加评论</button>
             <button type="button" :disabled="busy" @click="foldSubtrees(selectedRows.map(({ block }) => block), true)">折叠子块</button>
             <button type="button" :disabled="busy" @click="foldSubtrees(selectedRows.map(({ block }) => block), false)">展开子块</button>
@@ -2182,7 +2403,7 @@ onUnmounted(() => {
               :aria-pressed="selection?.ids.includes(block.id) ?? false"
               @click="activateBlockDot($event, block)">{{ blockStyle(block.id).numbered ? (block.position + 1) + '.' : '' }}</button>
             <span v-if="blockStyle(block.id).icon" class="block-icon">{{ blockStyle(block.id).icon }}</span>
-            <template v-if="block.marker && editing !== block.id">
+            <template v-if="block.marker && (editing !== block.id || taskPrefix(draft))">
               <input type="checkbox" class="task-check" :class="{ 'task-doing': block.marker === 'DOING' }"
                 :aria-label="block.marker === 'DONE' ? '重新打开任务' : '完成任务'"
                 :title="block.marker === 'DOING' ? '进行中' : block.marker === 'DONE' ? '已完成' : '未开始'"
@@ -2192,11 +2413,14 @@ onUnmounted(() => {
             </template>
             <div class="block-body">
               <template v-if="editing === block.id">
-                <textarea :ref="(node) => { if (node) editor = node as HTMLTextAreaElement }" v-model="draft"
-                  :data-block="block.id" :readonly="busy" aria-label="编辑块" rows="1"
-                  @input="changeDraft" @click="updateCompletion" @select="updateCompletion" @paste="pasteMedia"
-                  @blur="completion = undefined; saveDraft().catch(report)"
-                  @keydown="handleBlockKey($event, block)"></textarea>
+                <div class="block-text block-text-editing" :data-block-heading="blockStyle(block.id).heading ?? undefined"
+                  :class="{ 'task-done': taskPrefix(draft) === 'DONE ' }">
+                  <BlockEditor :ref="(node) => { if (node) editor = node as unknown as BlockEditorHandle }" v-model="draft"
+                    :block-id="block.id" :readonly="busy"
+                    @input="changeDraft" @selection="updateCompletion" @paste="pasteMedia"
+                    @blur="completion = undefined; saveDraft().catch(report)"
+                    @keydown="handleBlockKey($event, block)" />
+                </div>
                 <ul v-if="completion && matches.length" class="completion results" aria-label="页面补全">
                   <li v-for="(page, index) in matches" :key="page.id">
                     <button type="button" :class="{ chosen: index === choice }"
@@ -2208,7 +2432,7 @@ onUnmounted(() => {
                 :role="blockStyle(block.id).heading ? 'heading' : undefined" :aria-level="blockStyle(block.id).heading ?? undefined"
                 :class="{ 'block-text-editable': !markdown.images.length && !markdown.videos.length,
                 'task-done': block.marker === 'DONE' }"
-                @click="!markdown.images.length && !markdown.videos.length && run(() => edit(block))">
+                @click="!markdown.images.length && !markdown.videos.length && run(() => edit(block, { x: $event.clientX, y: $event.clientY }))">
                 <MarkdownContent :markdown="markdown" :open-page="openByTitle" :open-link="openMarkdownLink" :open-block="openBlockReference"
                   :seek-video="markdown.hasTimestamp && videoAncestor(block) ? (seconds) => seekVideo(block, seconds) : undefined">
                   <template #image="{ image }">
@@ -2220,13 +2444,17 @@ onUnmounted(() => {
                       @copy="copyBlockImage(image)" @remove="updateBlockImage(block, image)" />
                   </template>
                   <template #video="{ video }">
-                    <BlockVideo :src="assetSource(video.path)" :width="video.width" :align="video.align"
+                    <BlockVideo :src="video.online ? undefined : assetSource(video.path)" :online="video.online"
+                      :graph-id="graphId"
+                      @screenshot="(seconds,body)=>saveVideoNote(block.id,seconds,body)"
+                      :player-key="video === markdown.videos[0] ? block.id : undefined"
+                      :width="video.width" :align="video.align"
                       :added-at="video.addedAt" :caption="video.caption"
                       :disabled="busy" :block-dragging="Boolean(dragging)"
                       @resize="updateBlockVideo(block, video, $event)"
                       @align="updateBlockVideo(block, video, video.width, $event)"
                       @caption="updateBlockVideo(block, video, video.width, video.align, $event)"
-                      @copy="copyVideoLink(video.path)" @remove="updateBlockVideo(block, video)" />
+                      @copy="copyVideoLink(video)" @open="openOnlineVideo(video)" @login="loginVideoSite(video)" @native="openNativeVideo(block, video)" @remove="updateBlockVideo(block, video)" />
                   </template>
                 </MarkdownContent>
                 <button v-if="!markdown.images.length && !markdown.videos.length" class="edit-button visually-hidden"
@@ -2312,6 +2540,10 @@ onUnmounted(() => {
           :disabled="busy" @click="loadOlder">加载更早的日志</button>
 
         <PageIndex v-if="view.kind === 'pages'" :pages="pages" @open="openPage" @preview="openPreview" @create="openSearch" />
+        <StudyCenter v-if="view.kind === 'study'" :graph-id="graphId" :asset-source="assetSource"
+          @settings="openWorkspaceAction('AI 设置')"
+          :import-video="importVideo" :notice="notice" @busy="busy = $event; notice = ''"
+          @locate="openSearchBlock" @cards="refreshReviewCount" @review="openReview" />
         <GraphView v-if="view.kind === 'graph'" @open="openPage" @exit="exitStudyView" />
 
         <section v-if="view.kind === 'tasks'" aria-label="任务面板">
@@ -2421,7 +2653,10 @@ onUnmounted(() => {
                 :style="{ marginInlineStart: (Math.min(depth, 8) - 1) * 14 + 'px' }">
                 <MarkdownContent :markdown="markdown" :open-page="openByTitle" :open-link="openMarkdownLink">
                   <template #image="{ image }"><img v-if="imageSource(image.path)" :src="imageSource(image.path)" :alt="image.alt" /></template>
-                  <template #video="{ video }"><video v-if="assetSource(video.path)" :src="assetSource(video.path)" controls preload="metadata" /></template>
+                  <template #video="{ video }">
+                    <VideoPlayer v-if="video.online || assetSource(video.path)" class="preview-video"
+                      :src="video.online ? undefined : assetSource(video.path)" :online="video.online" />
+                  </template>
                 </MarkdownContent>
               </div>
               <div class="actions review-ratings">
@@ -2470,7 +2705,7 @@ onUnmounted(() => {
   min-height: calc(100% - var(--notes-top-padding) - var(--notes-bottom-padding));
 }
 .notes.page-index-content { max-width: 1220px; padding-inline: clamp(12px, 3vw, 32px); }
-.notes :is(.block-body .block-text, textarea[data-block]) { font-family: var(--editor-font); font-size: var(--editor-size); }
+.notes .block-body .block-text { font-family: var(--editor-font); font-size: var(--editor-size); }
 .notes.graph-content {
   box-sizing: border-box;
   display: flex;
@@ -2505,6 +2740,7 @@ onUnmounted(() => {
 .review-card kbd { color: #a9cbd1; margin-inline-start: 4px; }
 .review-ratings { margin-block: 12px; }
 .review-card :is(img, video) { display: block; max-width: 100%; }
+.preview-video { aspect-ratio: 16 / 9; max-width: 100%; }
 .review-dialog {
   box-sizing: border-box; width: min(900px, calc(100% - 32px)); height: min(630px, calc(100% - 40px));
   max-width: none; max-height: none; padding: clamp(16px, 3vw, 30px); color: #d4ebee;
@@ -2692,6 +2928,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .block-body { position: relative; flex: 1; min-width: 0; }
 .block-text { min-height: 24px; padding: 2px 4px; white-space: pre-wrap; }
 .block-text-editable { cursor: text; }
+/* 编辑中的块保持渲染样式，只用一圈淡色描边标出正在编辑的位置。 */
+.block-text-editing {
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  cursor: text;
+}
 .block-text :deep(.inline-link),
 .block-text :deep(.block-markdown a) {
   display: inline;
@@ -2714,6 +2956,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   cursor: pointer;
 }
 .block-text :deep(.video-timestamp:hover) { background: var(--hover); }
+.block-text :deep(.video-range) { border-radius: 4px; background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .block-text :deep(.video-timestamp:focus-visible) { outline: 2px solid var(--accent); }
 .block-text :deep(.inline-link:hover) { background: var(--hover); }
 .block-text :deep(.inline-link:focus-visible) { outline: 2px solid var(--accent); }
@@ -2775,13 +3018,10 @@ textarea {
   resize: none;
 }
 textarea::placeholder, input::placeholder { color: #a9cbd1; }
-.search-panel, .completion { border: 1px solid var(--divider); border-radius: 6px; background: var(--left-bg); }
-.search-panel { margin-bottom: 18px; padding: 10px; }
-.search-panel input { flex: 1; min-width: 100px; padding: 5px 8px; border: 1px solid var(--divider); border-radius: 4px; background: var(--content-bg); }
+.completion { border: 1px solid var(--divider); border-radius: 6px; background: var(--left-bg); }
 .completion { position: absolute; z-index: 1; top: 100%; width: min(100%, 260px); }
 .results { list-style: none; margin: 0; padding: 4px; }
 .results button { width: 100%; text-align: left; overflow-wrap: anywhere; }
-.search-panel .results { max-height: 45vh; overflow: auto; }
 .page-list { margin-top: 12px; }
 .reference { display: grid; gap: 2px; padding-block: 7px; white-space: pre-wrap; }
 .reference .muted { font-size: 12px; }

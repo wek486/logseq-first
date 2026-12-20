@@ -10,6 +10,12 @@ struct CardState {
     reviewed: Option<String>,
 }
 
+pub(super) fn valid_previous(json: &str) -> bool {
+    serde_json::from_str::<CardState>(json).is_ok_and(|s|
+        (0..=36500).contains(&s.interval) && (130..=1000000).contains(&s.ease)
+        && (0..=10000000).contains(&s.reps) && (0..=10000000).contains(&s.lapses))
+}
+
 fn schedule(state: &mut CardState, rating: &str) -> Result<()> {
     let q = match rating {
         "again" => 1, "hard" => 3, "good" => 4, "easy" => 5,

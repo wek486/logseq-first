@@ -39,18 +39,21 @@ const graphActions = [
   { label: '导入已有笔记', icon: 'M10 4a4 2 0 1 1-8 0 4 2 0 0 1 8 0z M2 4v7c0 1 2 2 4 2 M2 7c0 1 2 2 4 2 M8 11l3-3 3 3m-3-3v6' },
   { label: '所有图谱', icon: 'M2 2h4v4H2z M10 2h4v4h-4z M2 10h4v4H2z M10 10h4v4h-4z' },
 ]
-const pageActions = ['添加收藏', '删除本页', '导出页面', '发布页面']
+const pageActions = ['添加收藏', 'AI 梳理本页', '页面历史', '删除本页', '导出页面', '发布页面']
 const workspaceActions = [
   { label: '设置', icon: 'M8 2v2m0 8v2M2 8h2m8 0h2M4 4l1 1m6 6 1 1m0-8-1 1m-6 6-1 1M11 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0z' },
   { label: '插件', icon: 'M2 3h4v4H2z M2 10h4v4H2z M9 10h4v4H9z M9 5h5m-2.5-2.5v5' },
   { label: '外观', icon: 'M8 2h5v12H8z M8 4 4 3 2 12l6 2m2-3h1' },
+  { label: 'AI 设置', icon: 'M8 2l1.5 3.5L13 7l-3.5 1.5L8 12l-1.5-3.5L3 7l3.5-1.5z M12.5 11l.7 1.3 1.3.7-1.3.7-.7 1.3-.7-1.3-1.3-.7 1.3-.7z' },
   { label: '回收站', icon: 'M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10M7 7v4m2-4v4' },
+  { label: '备份与恢复', icon: 'M2 8a6 6 0 1 0 2-4M2 1v4h4M8 5v4l3 1' },
   { label: '导出图谱', icon: 'M10 4a4 2 0 1 1-8 0 4 2 0 0 1 8 0zm-8 0v7c0 1 2 2 4 2m-4-6c0 1 2 2 4 2m-4-6c0 1 2 2 4 2' },
   { label: '导入', icon: 'M4 2h5l3 3v9H4z M9 2v3h3m-6 5 2-2 2 2m-2-2v4' },
   { label: '登录', icon: 'M11 5a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM3 14v-1a5 5 0 0 1 10 0v1' },
 ]
 const navigation = [
   { label: '日志', icon: 'M4 5h12v12H4z M4 9h12 M7 3v4 M13 3v4 M7 12h2v2H7z' },
+  { label: '学习中心', icon: 'M2 4h16v11H2z M8 7l5 2.5L8 12z M7 18h6' },
   { label: '记忆卡片', icon: 'M5 6l8-3 4 10-8 3z M3 9l3 9 6-2 M11 6l2 4' },
   { label: '页面', icon: 'M7 3h5l4 4v10H7z M12 3v4h4 M4 7v12h9' },
   { label: '任务', icon: 'M4 4h12v12H4z M7 10l2 2 4-4' },
@@ -58,7 +61,7 @@ const navigation = [
 ]
 const sides = ['left', 'right'] as const
 const labels = { left: '左侧栏', right: '右侧栏' }
-const rightTabs = computed(() => props.hasPreview ? ['目录', '页面图谱', '帮助', '页面预览'] : ['目录', '页面图谱', '帮助'])
+const rightTabs = computed(() => props.hasPreview ? ['目录', '页面图谱', '帮助', 'AI', '页面预览'] : ['目录', '页面图谱', '帮助', 'AI'])
 const selectedTab = ref('目录')
 const activeTab = computed(() => rightTabs.value.includes(selectedTab.value) ? selectedTab.value : '目录')
 const defaultWidth = { left: 224, right: 304 }
@@ -145,7 +148,11 @@ function closeGraph() {
   graphWidthBefore = undefined
   selectedTab.value = '目录'
 }
-defineExpose({ showPreview, expandGraph, closeGraph })
+function showAi() {
+  if (!widths.right) widths.right = defaultWidth.right
+  selectedTab.value = 'AI'
+}
+defineExpose({ showPreview, showAi, expandGraph, closeGraph })
 
 function beginResize(side: Side, event: PointerEvent) {
   if (event.button !== 0 || drag.value) return
@@ -878,6 +885,8 @@ onUnmounted(() => {
 .content-scroll {
   height: 100%;
   overflow: auto;
+  /* 内嵌视频播放器在侧栏模式下会占用右侧，这里让出同样宽度 */
+  padding-right: var(--video-dock-space, 0px);
 }
 
 @media (forced-colors: none) {

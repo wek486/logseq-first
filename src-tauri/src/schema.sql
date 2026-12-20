@@ -1,5 +1,21 @@
 PRAGMA foreign_keys = ON;
 
+-- A restored graph receives a new identity and establishes a new common base.
+CREATE TABLE IF NOT EXISTS sync_meta (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    uid TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_base (
+    peer TEXT NOT NULL,
+    title_lower TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY(peer, title_lower)
+);
+CREATE TABLE IF NOT EXISTS sync_keys (
+    block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+    uid TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -160,3 +176,94 @@ CREATE TABLE IF NOT EXISTS assets (
     sha256 TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 视频知识时间轴。资源和锚点都从 Block 文本派生（和 links 一样），Block 删除时级联清理；时间统一用毫秒。
+CREATE TABLE IF NOT EXISTS video_resources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL CHECK (platform IN ('bilibili', 'youtube', 'local')),
+    external_id TEXT NOT NULL,
+    part INTEGER NOT NULL DEFAULT 1 CHECK (part >= 1),
+    title TEXT,
+    duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms > 0),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (platform, external_id, part)
+);
+
+CREATE TABLE IF NOT EXISTS block_videos (
+    block_id INTEGER NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    video_id INTEGER NOT NULL REFERENCES video_resources(id) ON DELETE CASCADE,
+    PRIMARY KEY (block_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS video_anchors (
+    block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+    start_ms INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms INTEGER CHECK (end_ms IS NULL OR end_ms > start_ms)
+);
+
+CREATE TABLE IF NOT EXISTS video_progress (
+    video_id INTEGER PRIMARY KEY REFERENCES video_resources(id) ON DELETE CASCADE,
+    position_ms INTEGER NOT NULL CHECK (position_ms >= 0),
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS video_index_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    version INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_block_videos_video ON block_videos(video_id);
+
+CREATE TABLE IF NOT EXISTS courses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
+CREATE TABLE IF NOT EXISTS course_lessons (
+    course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    video_id INTEGER NOT NULL REFERENCES video_resources(id) ON DELETE CASCADE,
+    block_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY(course_id,video_id)
+);
+CREATE TABLE IF NOT EXISTS video_study (
+    video_id INTEGER PRIMARY KEY REFERENCES video_resources(id) ON DELETE CASCADE,
+    watched_ms INTEGER NOT NULL DEFAULT 0,
+    later INTEGER NOT NULL DEFAULT 0,
+    completed_day TEXT
+);
+CREATE TABLE IF NOT EXISTS study_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    daily_goal INTEGER NOT NULL DEFAULT 1
+);
+INSERT OR IGNORE INTO study_settings(id) VALUES(1);
+CREATE TABLE IF NOT EXISTS video_subtitles (
+    video_id INTEGER PRIMARY KEY REFERENCES video_resources(id) ON DELETE CASCADE,
+    file_name TEXT NOT NULL,
+    cues TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS page_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    saved_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),
+    before_restore INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_versions_page ON page_versions(page_id,id);
+CREATE TABLE IF NOT EXISTS version_blocks (
+    version_id INTEGER NOT NULL REFERENCES page_versions(id) ON DELETE CASCADE,
+    id INTEGER NOT NULL,
+    parent_id INTEGER,
+    position INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    collapsed INTEGER NOT NULL,
+    PRIMARY KEY(version_id,id)
+);
+CREATE TABLE IF NOT EXISTS backup_preferences (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    hours INTEGER NOT NULL DEFAULT 24,
+    keep_count INTEGER NOT NULL DEFAULT 14,
+    failure TEXT
+);
+INSERT OR IGNORE INTO backup_preferences(singleton) VALUES(1);

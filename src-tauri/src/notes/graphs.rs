@@ -32,14 +32,17 @@ impl Database {
 
     fn registry(&self) -> Result<Db> { Db::open(&self.root.join("graphs.sqlite3")) }
 
-    fn path_for(&self, id: i64) -> PathBuf {
+    pub(super) fn path_for(&self, id: i64) -> PathBuf {
         if id == 1 { self.root.join("notes.sqlite3") }
         else { self.root.join("graphs").join(format!("{id}.sqlite3")) }
     }
 
+    pub(super) fn current_id(&self) -> Result<i64> {
+        self.selected.lock().map(|id| *id).map_err(|_| "无法读取当前图谱".into())
+    }
+
     pub fn path(&self) -> Result<PathBuf> {
-        let id = *self.selected.lock().map_err(|_| "无法读取当前图谱")?;
-        Ok(self.path_for(id))
+        Ok(self.path_for(self.current_id()?))
     }
 
     pub fn open(&self) -> Result<Db> { Db::open(&self.path()?) }
@@ -64,6 +67,19 @@ pub fn create_workspace_graph(
 }
 
 fn create_graph(database: &Database, name: &str, pages: Option<Vec<workspace::ImportPage>>, day: &str) -> Result<i64> {
+    create_from(database, name, pages, day, None)
+}
+
+pub(super) fn create_from(database: &Database, name: &str, pages: Option<Vec<workspace::ImportPage>>, day: &str, snapshot: Option<&Path>) -> Result<i64> {
+    create_initialized(database, name, snapshot, |db| {
+        if let Some(pages) = pages {
+            db.transaction(|| workspace::import_pages(db, pages, day))?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn create_initialized(database: &Database, name: &str, snapshot: Option<&Path>, populate: impl FnOnce(&Db) -> Result<()>) -> Result<i64> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
         return Err("请输入 1–60 个字符的图谱名称".into());
@@ -80,11 +96,16 @@ fn create_graph(database: &Database, name: &str, pages: Option<Vec<workspace::Im
         fs::create_dir_all(path.parent().ok_or("找不到图谱目录")?).map_err(|error| error.to_string())?;
         fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|error| error.to_string())?;
         created = Some(path.clone());
-        init(&path)?;
-        if let Some(pages) = pages {
-            let db = Db::open(&path)?;
-            db.transaction(|| workspace::import_pages(&db, pages, day))?;
+        if let Some(source) = snapshot {
+            fs::copy(source, &path).map_err(|e| e.to_string())?;
         }
+        init(&path)?;
+        let db = Db::open(&path)?;
+        if snapshot.is_some() {
+            // A restored copy has no relationship with the original sync target.
+            db.batch("DELETE FROM sync_meta; DELETE FROM sync_base;")?;
+        }
+        populate(&db)?;
         Ok(id)
     });
     if result.is_err() && let Some(path) = created {
@@ -99,6 +120,8 @@ pub fn switch_workspace_graph(database: State<Database>, id: i64) -> Result<()> 
 }
 
 fn switch_graph(database: &Database, id: i64) -> Result<()> {
+    // Pairing, backup and restore pin the active graph for their whole write.
+    let _guard = backup::lock()?;
     let mut selected = database.selected.lock().map_err(|_| "无法切换图谱")?;
     if *selected == id { return Ok(()); }
     let registry = database.registry()?;
