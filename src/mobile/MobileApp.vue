@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { localDay } from '../command/journal-date'
 import MobileTasks from './MobileTasks.vue'
@@ -8,14 +8,17 @@ import MobileSearch from './MobileSearch.vue'
 import MobileData from './MobileData.vue'
 import MobileImage from './MobileImage.vue'
 import MobileVideo from './MobileVideo.vue'
-import { imagePaths, videoPaths, videoMarkup, withoutMedia, forgetMissingImages } from './images'
-import { native } from './native'
+import MobileBlock from './MobileBlock.vue'
+import { imagePaths, videoPaths, videoMarkup, forgetMissingImages } from './images'
+import { completeLink, cycleHeading, cycleTask, linkQuery, pageLink, toggleWrap, type Edit } from './format'
+import { native, openExternal } from './native'
 import { configureSync, schedule, pause, syncNow, syncState } from './sync'
 import './mobile.css'
 
 interface Page { id: number; title: string; journal_day: string | null }
 interface Block { id: number; parent_id: number | null; collapsed: boolean; content: string }
 interface Note { page: Page; blocks: Block[] }
+interface Reference { block_id: number; page_id: number; title: string; content: string }
 const tabs = [
   ['日记', 'M4 5a2 2 0 012-2h14v18H6a2 2 0 01-2-2zm0 14a2 2 0 012-2h14M9 8h6'],
   ['查找', 'M17 10a7 7 0 11-14 0 7 7 0 0114 0zm-2 5 6 6'],
@@ -44,6 +47,30 @@ const recovered = ref<string>()
 const picking = ref(false)
 const imageVersion = ref(0)
 const notice = ref('')
+/** 经页面链接打开的页面路径，返回时逐级退回。 */
+const trail = ref<{ id: number; title: string }[]>([])
+const cursor = ref(0)
+const choices = ref<Page[]>()
+/** 链接到当前页的其他块，按所在页面分组显示在页尾。 */
+const refs = ref<Reference[]>([])
+const refGroups = computed(() => {
+  const groups = new Map<number, { page_id: number; title: string; items: Reference[] }>()
+  for (const r of refs.value) {
+    if (r.page_id === note.value?.page.id) continue
+    if (!groups.has(r.page_id)) groups.set(r.page_id, { page_id: r.page_id, title: pageLabel(r.title), items: [] })
+    groups.get(r.page_id)!.items.push(r)
+  }
+  return [...groups.values()]
+})
+const refCount = computed(() => refGroups.value.reduce((n, g) => n + g.items.length, 0))
+function pageLabel(title: string) {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(title) && new Date(title + 'T12:00:00')
+  return day && !isNaN(day.getTime()) ? `${day.getMonth() + 1} 月 ${day.getDate()} 日` : title
+}
+async function loadRefs(pageId: number) {
+  const list = await invoke<Reference[]>('list_backlinks', { pageId }).catch(() => [])
+  if (note.value?.page.id === pageId) refs.value = list
+}
 const journal = computed(() => note.value?.page.journal_day)
 const date = computed(() => new Date((journal.value || localDay()) + 'T12:00:00'))
 const week = computed(() => Array.from({ length: 7 }, (_, i) => {
@@ -122,6 +149,7 @@ async function reload() {
   if (!note.value) return
   const loaded = await invoke<Note>('load_page', { pageId: note.value.page.id })
   if (note.value?.page.id === loaded.page.id && !selected.value) note.value = loaded
+  await loadRefs(loaded.page.id)
 }
 function cursorAt() {
   const el = editor.value
@@ -147,6 +175,91 @@ function insertMedia(action: 'take-photo' | 'record-video' | 'pick-media') {
     await flush()
   })
 }
+/** 格式按钮改写正文后保持键盘和选区，照常进入自动保存。 */
+function format(change: (edit: Edit) => Edit) {
+  const el = editor.value
+  if (!el || busy.value || recovered.value !== undefined) return
+  const next = change({ text: draft.value, start: el.selectionStart, end: el.selectionEnd })
+  composing.value = false
+  draft.value = el.value = next.text
+  el.focus()
+  el.setSelectionRange(next.start, next.end)
+  cursor.value = next.end
+  input()
+}
+const asking = computed(() => selected.value && recovered.value === undefined ? linkQuery(draft.value, cursor.value) : undefined)
+const suggestions = computed(() => {
+  const ask = asking.value
+  if (!ask || !choices.value) return []
+  const q = ask.query.trim().toLowerCase()
+  const own = note.value?.page.id
+  const hits = choices.value.filter(p => p.id !== own && (!q || p.title.toLowerCase().includes(q)))
+  hits.sort((a, b) => Number(!a.title.toLowerCase().startsWith(q)) - Number(!b.title.toLowerCase().startsWith(q)))
+  return hits.slice(0, 8)
+})
+const exact = computed(() => !!asking.value && choices.value?.some(p => p.title.toLowerCase() === asking.value!.query.trim().toLowerCase()))
+watch(asking, ask => {
+  if (ask && !choices.value) invoke<Page[]>('list_page_choices').then(list => { choices.value = list }).catch(() => { choices.value = [] })
+})
+function choose(title: string) {
+  const ask = asking.value
+  if (!ask || !title.trim()) return
+  format(edit => completeLink(edit.text, ask.from, edit.end, title.trim()))
+}
+function trackCursor() {
+  const el = editor.value
+  if (el && document.activeElement === el) cursor.value = el.selectionEnd
+}
+function remember() {
+  const page = note.value?.page
+  if (!page || trail.value[trail.value.length - 1]?.id === page.id) return
+  trail.value.push({ id: page.id, title: pageLabel(page.journal_day ?? page.title) })
+}
+function openTitle(title: string) {
+  return run(async () => {
+    const page = await invoke<Page>('open_page', { title })
+    if (page.id === note.value?.page.id) return
+    remember()
+    await show(page.id)
+  })
+}
+function openReference(id: number) {
+  return run(async () => {
+    const pageId = await invoke<number | null>('find_block_page', { id })
+    if (pageId === null) throw new Error('引用的块不存在或所在页面已移入回收站')
+    if (pageId !== note.value?.page.id) remember()
+    await show(pageId, id)
+  })
+}
+function openLink(url: string) {
+  openExternal(url).catch(e => { error.value = String(e) })
+}
+function follow(pageId: number, blockId?: number) {
+  return run(async () => {
+    if (pageId !== note.value?.page.id) remember()
+    await show(pageId, blockId)
+  })
+}
+function toggleRef(r: Reference) {
+  return run(async () => {
+    const done = r.content.startsWith('DONE ')
+    const [updated] = await invoke<Block[]>('set_blocks_marker', { blockIds: [r.block_id], marker: done ? 'TODO' : 'DONE' })
+    if (updated) r.content = updated.content
+    schedule(20_000)
+  })
+}
+function goBack() {
+  const last = trail.value.pop()
+  if (last) void run(() => show(last.id))
+}
+function toggleTask(b: Block) {
+  return run(async () => {
+    const done = b.content.startsWith('DONE ')
+    const [updated] = await invoke<Block[]>('set_blocks_marker', { blockIds: [b.id], marker: done ? 'TODO' : 'DONE' })
+    if (updated) b.content = updated.content
+    schedule(20_000)
+  })
+}
 function save() {
   flush().catch(e => { error.value = '保存失败 · ' + e })
 }
@@ -159,6 +272,7 @@ function resize() {
 function input() {
   cache(selected.value!)
   resize()
+  trackCursor()
   clearTimeout(timer)
   if (!composing.value) timer = setTimeout(save, 450)
 }
@@ -215,6 +329,8 @@ async function show(pageId: number, blockId?: number) {
   const loaded = await invoke<Note>('load_page', { pageId })
   finish()
   note.value = loaded
+  refs.value = []
+  void loadRefs(pageId)
   target.value = blockId
   folded.value = new Set(loaded.blocks.filter(b => b.collapsed).map(b => b.id))
   let parent = loaded.blocks.find(b => b.id === blockId)?.parent_id
@@ -239,6 +355,7 @@ async function show(pageId: number, blockId?: number) {
 }
 function day(value = localDay()) {
   if (!value) return
+  trail.value = []
   return run(async () => {
     graph.value ??= (await invoke<{ active_id: number }>('list_workspace_graphs')).active_id
     const page = await invoke<Page>('get_or_create_journal', { day: value })
@@ -249,6 +366,7 @@ function day(value = localDay()) {
 function navigate(index: number) {
   if (managing.value) return
   if (!index) return day()
+  trail.value = []
   return run(async () => {
     finish()
     note.value = undefined
@@ -314,12 +432,13 @@ function visibility() {
   schedule(1500)
 }
 function back(event: Event) {
-  if (!busy.value && !selected.value && !tab.value && journal.value === localDay()) return
+  if (!busy.value && !selected.value && !tab.value && !trail.value.length && journal.value === localDay()) return
   event.preventDefault()
   if (busy.value || managing.value || recovered.value !== undefined) return
   if (confirmDelete.value) confirmDelete.value = false
   else if (picking.value) picking.value = false
   else if (selected.value) void run(finish)
+  else if (trail.value.length) goBack()
   else if (tab.value && note.value) void navigate(tab.value)
   else if (tab.value === 1 && query.value) query.value = ''
   else void day()
@@ -353,11 +472,13 @@ onMounted(() => {
   window.addEventListener('mobile-back', back)
   window.addEventListener('pagehide', save)
   document.addEventListener('visibilitychange', visibility)
+  document.addEventListener('selectionchange', trackCursor)
 })
 onUnmounted(() => {
   window.removeEventListener('mobile-back', back)
   window.removeEventListener('pagehide', save)
   document.removeEventListener('visibilitychange', visibility)
+  document.removeEventListener('selectionchange', trackCursor)
   pause()
   save()
 })
@@ -372,7 +493,8 @@ onUnmounted(() => {
     <div v-if="notice" class="notice info" role="status">{{ notice }} <button @click="notice = ''">关闭</button></div>
     <main ref="main">
       <template v-if="note">
-        <button v-if="tab" class="back" @click="navigate(tab)">‹ 返回{{ tabs[tab][0] }}</button>
+        <button v-if="trail.length" class="back" @click="goBack">‹ 返回「{{ trail[trail.length - 1].title }}」</button>
+        <button v-else-if="tab" class="back" @click="navigate(tab)">‹ 返回{{ tabs[tab][0] }}</button>
         <template v-if="journal">
           <div class="date-head">
             <label>
@@ -407,18 +529,23 @@ onUnmounted(() => {
             </div>
           </div>
           <div v-else class="view">
-            <button class="body" @click="run(() => edit(b))">
-              <span v-if="withoutMedia(b.content) || !(imagePaths(b.content).length || videoPaths(b.content).length)">{{ withoutMedia(b.content) || '开始输入…' }}</span>
-              <span v-if="imagePaths(b.content).length" class="images">
-                <MobileImage v-for="path in imagePaths(b.content)" :key="path" :path="path" :version="imageVersion" />
-              </span>
-            </button>
-            <!-- 视频控件不能放在按钮里，否则点播放会进入编辑。 -->
-            <div v-if="videoPaths(b.content).length" class="videos">
-              <MobileVideo v-for="path in videoPaths(b.content)" :key="path" :path="path" :version="imageVersion" :graph="graph" />
-            </div>
+            <MobileBlock :id="b.id" :content="b.content" :version="imageVersion" :graph="graph"
+              @edit="run(() => edit(b))" @toggle="toggleTask(b)" @page="openTitle" @block="openReference" @link="openLink" />
           </div>
         </div>
+        <section v-if="refCount" class="refs" aria-label="引用本页的块">
+          <h2>{{ refCount }} 处引用</h2>
+          <div v-for="g in refGroups" :key="g.page_id" class="ref-group">
+            <button class="ref-page" @click="follow(g.page_id)">{{ g.title }}</button>
+            <div v-for="r in g.items" :key="r.block_id" class="entry">
+              <span class="bullet">•</span>
+              <div class="view">
+                <MobileBlock :id="r.block_id" :content="r.content" :version="imageVersion" :graph="graph"
+                  @edit="follow(r.page_id, r.block_id)" @toggle="toggleRef(r)" @page="openTitle" @block="openReference" @link="openLink" />
+              </div>
+            </div>
+          </div>
+        </section>
       </template>
       <MobileSearch v-else-if="tab===1" v-model="query" @open="open" @create="create" />
       <MobileTasks v-else-if="tab===2" @open="open" />
@@ -441,7 +568,21 @@ onUnmounted(() => {
         <button @click="insertMedia('pick-media')">相册</button>
         <button @click="picking=false">取消</button>
       </div>
-      <div v-else class="tools">
+      <template v-else>
+      <div v-if="asking && (suggestions.length || asking.query.trim())" class="suggest" role="listbox" aria-label="链接到页面">
+        <button v-for="p in suggestions" :key="p.id" role="option" @pointerdown.prevent @mousedown.prevent @click="choose(p.title)">{{ p.title }}</button>
+        <button v-if="asking.query.trim() && !exact" class="new" @pointerdown.prevent @mousedown.prevent @click="choose(asking.query)">新页面「{{ asking.query.trim() }}」</button>
+      </div>
+      <div class="format" role="toolbar" aria-label="格式">
+        <button @pointerdown.prevent @mousedown.prevent @click="format(cycleTask)">待办</button>
+        <button @pointerdown.prevent @mousedown.prevent @click="format(cycleHeading)">标题</button>
+        <button class="bold" @pointerdown.prevent @mousedown.prevent @click="format(e => toggleWrap(e, '**'))">加粗</button>
+        <button class="italic" @pointerdown.prevent @mousedown.prevent @click="format(e => toggleWrap(e, '*'))">斜体</button>
+        <button class="strike" @pointerdown.prevent @mousedown.prevent @click="format(e => toggleWrap(e, '~~'))">划线</button>
+        <button class="code" @pointerdown.prevent @mousedown.prevent @click="format(e => toggleWrap(e, '`'))">代码</button>
+        <button @pointerdown.prevent @mousedown.prevent @click="format(pageLink)">[[ 链接</button>
+      </div>
+      <div class="tools">
         <button :disabled="busy" @click="picking=true">图片视频</button>
         <button :disabled="!selected.parent_id" @click="move('outdent')">提级</button>
         <button :disabled="current?.first" @click="move('indent')">缩进</button>
@@ -449,6 +590,7 @@ onUnmounted(() => {
         <button class="danger" @click="confirmDelete=true">删除</button>
         <button class="primary" @click="run(finish)">{{ saving ? '保存中' : '完成' }}</button>
       </div>
+      </template>
     </footer>
     <button v-if="!selected && syncLabel" class="sync-line" :class="syncState.state" @click="syncTap">{{ syncLabel }}</button>
     <nav v-if="!selected" aria-label="底部导航">

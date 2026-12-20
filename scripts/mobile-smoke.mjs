@@ -52,7 +52,9 @@ function mockCommands() {
         case 'get_or_create_journal':
           page.journal_day = args.day
           return page
-        case 'load_page': return structuredClone({ page, blocks: args.pageId === 2 ? [card, answer] : blocks })
+        case 'load_page':
+          if (args.pageId === 3) return { page: { id: 3, title: '周报', journal_day: null }, blocks: [] }
+          return structuredClone({ page, blocks: args.pageId === 2 ? [card, answer] : blocks })
         case 'create_block': {
           const created = { id: blocks.length + 1, content: '', parent_id: null, collapsed: false }
           blocks.push(created)
@@ -73,7 +75,19 @@ function mockCommands() {
         case 'search_notes':
           return { hits: [{ page_id: 1, block_id: 1, title: '日志', snippet: blocks[0]?.content }], more: false }
         case 'list_tasks': return [{ page_id: 1, block_id: 1, content: 'TODO 整理', marker }]
-        case 'set_blocks_marker': marker = args.marker; return
+        case 'set_blocks_marker': {
+          marker = args.marker
+          const hit = blocks.find(b => args.blockIds.includes(b.id))
+          if (!hit) return []
+          hit.content = (args.marker ? args.marker + ' ' : '') + hit.content.replace(/^(TODO|DOING|DONE) /, '')
+          sessionStorage.blocks = JSON.stringify(blocks)
+          return [structuredClone(hit)]
+        }
+        case 'list_backlinks': return args.pageId === 3
+          ? blocks.filter(b => b.content.includes('[[周报]]')).map(b => ({ block_id: b.id, page_id: 1, title: '2026-12-20', content: b.content, marker: null }))
+          : []
+        case 'list_page_choices': return [{ id: 1, title: '日志', journal_day: null }, { id: 3, title: '周报', journal_day: null }]
+        case 'open_page': return { id: 3, title: args.title, journal_day: null }
         case 'review_queue': return { blocks: rated ? [] : [card], reviewed: +rated, remaining: +!rated }
         case 'rate_card': rated = args.id === card.id && args.rating === 'good'; return
         default: throw Error(command)
@@ -94,7 +108,47 @@ try {
   const tap = text => p.getByText(text, { exact: true }).tap()
   const field = p.locator('textarea')
   await tap('＋ 快速记录')
-  await field.fill('移动笔记')
+  await field.fill('移动笔记 重要')
+  // 格式按钮改写选区，键盘焦点留在输入框。
+  await field.evaluate(e => e.setSelectionRange(5, 7))
+  await tap('加粗')
+  assert.equal(await field.inputValue(), '移动笔记 **重要**')
+  assert.ok(await field.evaluate(e => document.activeElement === e && e.value.slice(e.selectionStart, e.selectionEnd) === '重要'))
+  await tap('待办')
+  await tap('标题')
+  await tap('标题')
+  await tap('标题')
+  await tap('标题')
+  assert.equal(await field.inputValue(), 'TODO 移动笔记 **重要**')
+  await field.evaluate(e => e.setSelectionRange(e.value.length, e.value.length))
+  await field.press('End')
+  await field.pressSequentially(' ')
+  await tap('[[ 链接')
+  await p.keyboard.type('周')
+  await p.locator('.suggest', { hasText: '新页面「周」' }).waitFor()
+  await p.locator('.suggest button', { hasText: '周报' }).tap()
+  assert.equal(await field.inputValue(), 'TODO 移动笔记 **重要** [[周报]]')
+  await tap('完成')
+  const first = p.locator('.entry .body').first()
+  assert.equal(await first.locator('.block-markdown').textContent(), '移动笔记 重要 {周报}')
+  assert.equal(await first.locator('strong').textContent(), '重要')
+  await first.locator('.task-check').tap()
+  await p.locator('.entry .body.done').waitFor()
+  await first.locator('.task-check').tap()
+  await p.locator('.entry .body:not(.done) .task-check').waitFor()
+  await first.locator('.page-reference').tap()
+  await p.getByRole('heading', { name: '周报' }).waitFor()
+  // 周报页尾列出引用它的块，块里的链接和勾选照常可用。
+  await p.getByText('1 处引用').waitFor()
+  assert.equal(await p.locator('.refs .ref-page').textContent(), '12 月 20 日')
+  assert.equal(await p.locator('.refs strong').textContent(), '重要')
+  const back = p.locator('.back')
+  assert.match(await back.textContent(), /^‹ 返回「\d{1,2} 月 \d{1,2} 日」$/)
+  await back.tap()
+  await p.locator('.entry .body strong').waitFor()
+  await first.locator('.block-markdown').tap({ position: { x: 4, y: 6 } })
+  // 整个页面不能滚动，否则键盘弹出时编辑栏会离开键盘上沿。
+  assert.ok(await p.evaluate(() => document.scrollingElement.scrollHeight <= innerHeight + 1))
   await tap('下方新增')
   await field.fill('子项')
   await tap('缩进')
@@ -110,22 +164,25 @@ try {
   await p.locator('.editing .note-video').waitFor()
   await tap('完成')
   await p.locator('.entry .body .note-image').first().waitFor()
-  assert.equal(await p.locator('.entry .body').first().textContent(), '移动笔记')
-  // 视频显示在正文按钮之外，正文不露出视频标记；不在本机的视频可以请求下载。
-  assert.equal(await p.locator('.entry .body').nth(1).locator('span').first().textContent(), '子项')
-  assert.ok(!(await p.locator('.entry .body').nth(1).textContent()).includes('{{video'))
-  await p.locator('.entry .view > .videos .note-video').waitFor()
+  // 视频就地显示，正文不露出视频标记；不在本机的视频可以请求下载。
+  const second = await p.locator('.entry .body .block-markdown').nth(1).textContent()
+  assert.ok(second.startsWith('子项') && !second.includes('{{video'), second)
+  await p.locator('.entry .body .video-slot .note-video').waitFor()
+  // 隐藏的辅助按钮必须定位在正文滚动区内，长页面时才不会把整页撑出滚动。
+  const hidden = await p.evaluate(() => [...document.querySelectorAll('main .visually-hidden')]
+    .map(e => document.querySelector('main').contains(e.offsetParent)))
+  assert.ok(hidden.length >= 2 && hidden.every(Boolean), String(hidden))
   await tap('下载到本机')
   await p.getByText('已加入下载，下次与电脑同步时传到本机').waitFor()
   assert.deepEqual(await p.evaluate(() => JSON.parse(localStorage.getItem('lf-video-requests-1'))), ['assets/abcdef012345.mp4'])
-  await p.locator('.entry .body').nth(1).tap()
+  await p.locator('.entry .body .block-markdown').nth(1).tap({ position: { x: 4, y: 6 } })
   await tap('删除')
   await tap('确认删除')
   await tap('查找')
   await p.getByRole('searchbox').fill('移动')
   await tap('日志')
   await p.locator('.marked').waitFor()
-  await tap('移动笔记')
+  await p.locator('.entry .body .block-markdown').first().tap({ position: { x: 4, y: 6 } })
   await p.evaluate(() => { window.fail = true })
   await field.fill('草稿')
   await tap('完成')

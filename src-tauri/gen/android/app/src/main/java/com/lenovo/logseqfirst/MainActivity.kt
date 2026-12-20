@@ -1,5 +1,6 @@
 package com.lenovo.logseqfirst
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
@@ -215,8 +216,16 @@ class MainActivity : TauriActivity() {
       if (!mainFrame) return@addWebMessageListener
       if (pending != null) return@addWebMessageListener reply.postMessage("请先完成上一次操作")
       pending = reply
+      val data = message.data ?: ""
       try {
-        when (message.data) {
+        if (data.startsWith("open:")) {
+          // Links in notes open in the user's browser or mail app; only web and mail addresses.
+          val uri = Uri.parse(data.removePrefix("open:"))
+          if (uri.scheme !in setOf("http", "https", "mailto")) return@addWebMessageListener finishTransfer("只能打开网页和邮件链接")
+          startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+          return@addWebMessageListener finishTransfer("ok")
+        }
+        when (data) {
           "export" -> saveNotes.launch("logseq-${System.currentTimeMillis()}.json")
           "import" -> {
             File(cacheDir, "notes-in.json").delete()
@@ -239,7 +248,7 @@ class MainActivity : TauriActivity() {
           else -> finishTransfer("无效的文件操作")
         }
       } catch (_: android.content.ActivityNotFoundException) {
-        finishTransfer("这台手机没有可用的相机或相册应用")
+        finishTransfer(if (data.startsWith("open:")) "这台手机没有可以打开这个链接的应用" else "这台手机没有可用的相机或相册应用")
       } catch (_: Exception) {
         finishTransfer("无法打开系统文件选择器")
       }
