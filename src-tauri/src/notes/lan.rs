@@ -317,7 +317,7 @@ async fn receive_files<H: Host>(
     report: &mut AssetReport,
 ) -> Result<()> {
     for asset in want {
-        let (tag, body) = channel.take(1).await?;
+        let (tag, body) = channel.take(4096).await?;
         if tag != b'F' {
             return Err("同步协议错误，请确认两端版本一致".into());
         }
@@ -679,7 +679,7 @@ async fn computer_session<H: Host>(host: &H, channel: &mut Channel, graph: i64) 
         }
     }
     let report = report.ok_or("同步协议错误")?;
-    let (tag, _) = channel.take(0).await?;
+    let (tag, _) = channel.take(4096).await?;
     if tag != b'K' {
         return Err("同步协议错误".into());
     }
@@ -694,7 +694,7 @@ async fn computer_session<H: Host>(host: &H, channel: &mut Channel, graph: i64) 
     let phone_wants: Vec<String> = channel.take_json(b'W', LIMIT).await?;
     assets.sent = send_files(channel, host, graph, &phone_wants, &mine).await?;
     receive_files(channel, host, graph, &plan.want, &mut assets).await?;
-    let (tag, _) = channel.take(0).await?;
+    let (tag, _) = channel.take(4096).await?;
     if tag != b'D' {
         return Err("同步协议错误".into());
     }
@@ -1154,6 +1154,15 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
+    /// Rebinds the fixed emulator port between rounds even while the previous
+    /// connection is still in TIME_WAIT.
+    fn rebind(port: u16) -> TcpListener {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(([127, 0, 0, 1], port).into()).unwrap();
+        socket.listen(8).unwrap()
+    }
+
     #[tokio::test]
     #[ignore = "requires a prepared Android emulator and LF_EMULATOR_SYNC=1"]
     async fn emulator_sync() {
@@ -1175,8 +1184,10 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let mut cleanup = Cleanup { root: root.clone(), code: None };
         let desktop = Arc::new(Database::new(root).unwrap());
-        image(&desktop, "电脑端同步验证", b"\x89PNG\r\n\x1a\nemulator-image-from-desktop");
-        let listener = TcpListener::bind("127.0.0.1:19086").await.unwrap();
+        // A real 96x64 teal PNG so the phone preview can be checked by eye.
+        const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x60\x00\x00\x00\x40\x08\x02\x00\x00\x00\x6a\x56\xe5\x59\x00\x00\x00\x67\x49\x44\x41\x54\x78\xda\xed\xd0\x31\x0d\x00\x00\x08\x03\xb0\xa9\x45\x02\xfa\xe7\x80\x9b\xa3\x49\x15\x34\xd9\xe1\xa2\x40\x90\x20\x41\x82\x04\x09\x12\x24\x08\x41\x82\x04\x09\x12\x24\x48\x90\x20\x04\x09\x12\x24\x48\x90\x20\x41\x82\x10\x24\x48\x90\x20\x41\x82\x04\x09\x12\x84\x20\x41\x82\x04\x09\x12\x24\x48\x10\x82\x04\x09\x12\x24\x48\x90\x20\x41\x08\x12\x24\x48\x90\x20\x41\x82\x04\x09\x42\x90\x20\x41\x82\xfe\x29\x62\x6a\xa1\x2d\x93\x0f\xb6\xbf\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        image(&desktop, "电脑端同步验证", PNG);
+        let listener = rebind(19086);
         let mut key = [0; 32];
         getrandom::fill(&mut key).unwrap();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(".agent");
@@ -1200,5 +1211,28 @@ mod tests {
             .unwrap();
         assert!(!matches.is_empty(), "未收到移动端重启验证测试块");
         assert_eq!(summary.assets.sent, 1, "电脑图片未传到模拟器");
+        if std::env::var("LF_EMULATOR_PHONE_IMAGE").as_deref() == Ok("1") {
+            assert!(summary.assets.received >= 1, "未收到手机图片");
+        }
+        // Second round without a code: the phone reconnects with its stored key.
+        desktop.open().unwrap().batch(
+            "INSERT INTO blocks(page_id,position,content) SELECT id,1,'trusted round from desktop' FROM pages WHERE title='电脑端同步验证'",
+        ).unwrap();
+        eprintln!("waiting for a trusted sync from the emulator");
+        let listener = rebind(19086);
+        let summary = timeout(Duration::from_secs(180), serve_once(desktop.clone(), listener, None))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        eprintln!("trusted sync: {summary:?}");
+        assert!(summary.notes.sent >= 1 && summary.assets.sent == 0, "增量回连未传回电脑新增内容");
+        // Third round after revocation: the handshake is refused.
+        let id = super::devices::trusted(&desktop).unwrap().pop().unwrap().id;
+        desktop.registry().unwrap().execute("DELETE FROM trusted_devices WHERE id=?1", &[crate::sqlite::Value::Text(&id)]).unwrap();
+        eprintln!("waiting for a refused sync from the emulator");
+        let listener = rebind(19086);
+        let refused = timeout(Duration::from_secs(180), serve_once(desktop.clone(), listener, None)).await.unwrap();
+        assert!(refused.is_err());
     }
 }

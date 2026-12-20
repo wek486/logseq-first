@@ -51,6 +51,8 @@ body { margin:0; background:#fafbf9 }
 .mobile-app .notice { background:#fff3ec; padding:4px 16px; font-size:14px; overflow-wrap:anywhere; max-height:24vh; overflow:auto }
 .mobile-app .notice button { flex:none; padding:0 10px }
 .mobile-app .backup { padding:10px; overflow:auto; max-height:30vh; white-space:pre-wrap; overflow-wrap:anywhere }
+.mobile-app .entry.active { align-items:flex-start }
+.mobile-app .entry.active .bullet { padding-top:13px; line-height:1.65 }
 .mobile-app .entry .editing { flex:1; min-width:0 }
 .mobile-app .entry .editing textarea { width:100% }
 .mobile-app .images { display:flex; flex-wrap:wrap; gap:8px; padding:4px 0 12px }

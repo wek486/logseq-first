@@ -49,7 +49,7 @@ if (existsSync(strip)) {
   const stripped = spawnSync(strip, ['--strip-debug', target], { stdio: 'inherit' })
   if (stripped.status !== 0) throw Error('原生库调试信息处理失败')
 }
-const result = spawnSync('cmd.exe', ['/d', '/c', 'gradlew.bat', ':app:assemble' + flavor + 'Debug',
+const result = spawnSync('cmd.exe', ['/d', '/c', '.\\gradlew.bat', ':app:assemble' + flavor + 'Debug',
   '-x', ':app:rustBuild' + flavor + 'Debug', '--no-configuration-cache'], { cwd, env, stdio: 'inherit' })
 if (result.error) throw result.error
 if (result.status !== 0) process.exit(result.status || 1)

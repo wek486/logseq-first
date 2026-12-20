@@ -163,13 +163,21 @@ pub(super) fn plan(database: &Database, graph: i64, remote: &[Asset]) -> Result<
             plan.skipped += 1;
             continue;
         }
+        if !rows.is_empty() {
+            // Registered here already. Trust a file of the right size instead of
+            // hashing every image on every sync; fetch it again only if it is gone.
+            match fs::metadata(&live) {
+                Ok(m) if m.is_file() && m.len() == a.size => {}
+                Ok(_) => plan.skipped += 1,
+                Err(_) => plan.want.push(a.clone()),
+            }
+            continue;
+        }
         if matches(&live, a)? {
-            if rows.is_empty() {
-                // Same bytes already stored for another graph on this device.
-                match sniff(&live, a).and_then(|mime| register(&db, a, mime)) {
-                    Ok(()) => plan.linked += 1,
-                    Err(_) => plan.skipped += 1,
-                }
+            // Same bytes already stored for another graph on this device.
+            match sniff(&live, a).and_then(|mime| register(&db, a, mime)) {
+                Ok(()) => plan.linked += 1,
+                Err(_) => plan.skipped += 1,
             }
             continue;
         }
