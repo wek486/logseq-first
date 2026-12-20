@@ -147,7 +147,7 @@ pub async fn stream(
     request: &Request,
     emit: &mut (dyn FnMut(AiEvent) + Send),
 ) -> Result<Outcome> {
-    let client = reqwest::Client::builder()
+    let client = super::http::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(180))
         .build()

@@ -11,7 +11,7 @@ use std::{
 };
 use tauri::State;
 
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "android"))]
 pub mod ai_io;
 pub mod backup;
 pub mod sync;

@@ -35,6 +35,9 @@ body { margin:0; background:#fafbf9 }
 .mobile-app .week strong { display:block; font-size:17px; margin-top:5px }
 .mobile-app .week [aria-pressed=true],.mobile-app .tools .primary { background:var(--accent); color:white }
 .mobile-app .capture { background:#e8f4ef; color:var(--accent); border-radius:14px; width:100%; padding:13px; text-align:left; font-weight:600; margin-bottom:14px }
+.mobile-app .page-tools { display:flex; gap:8px }
+.mobile-app .page-tools .capture { flex:1 }
+.mobile-app .ai-open { display:flex; align-items:center; gap:4px; margin-bottom:14px; padding:0 14px; border-radius:14px; background:#e8f4ef; color:var(--accent); font-weight:600 }
 .mobile-app .entry { display:flex; align-items:baseline; border-bottom:1px solid var(--line) }
 .mobile-app .entry.marked { background:#fff2c9 }
 .mobile-app .entry.active { border-color:var(--accent) }

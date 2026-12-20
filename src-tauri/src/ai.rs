@@ -3,7 +3,8 @@
 //! 模型调用都在 Rust 里做，API Key 存在系统凭据管理器，前端拿不到。
 
 mod claude;
-mod keys;
+mod http;
+pub(crate) mod keys;
 mod openai;
 pub mod outline;
 
@@ -129,6 +130,7 @@ fn mode_task(mode: &str) -> Result<&'static str> {
         "outline" => "任务：把笔记整理成层次清楚的大纲。按主题归并重复和零散的内容，上层写主题，下层写要点和细节；每条简短，保留关键术语、数字和例子。",
         "summary" => "任务：提炼要点总结。顶层写 3 到 7 条最重要的结论，按重要程度排序；需要时每条下面最多补两条说明。如果原文里有未解决的问题或待办，最后加一条顶层条目“待解决”，把它们列在下面，没有就省略。",
         "cards" => "任务：把值得记住的知识点做成问答闪卡。每张卡是一个顶层条目，写成 `- 问题 #card`，下一行缩进两个空格写 `- 答案`。每个问题只考一个点、表述具体；答案简洁准确。按内容多少做 5 到 20 张，顶层条目不要加别的标签。",
+        "ask" => "任务：回答「额外要求」里用户提出的问题，只用这段笔记里的内容作答。先在顶层写一条直接的回答，再在下面用子条目列出依据，依据尽量引用原文的关键说法。笔记里找不到答案时，只输出一条“笔记里没有提到这个问题”，再列出最接近的相关内容，不要凭常识补全。",
         "chapters" => "任务：这些是看视频时记下的时间点笔记（[mm:ss] 或 [mm:ss-mm:ss] 开头）。按内容把它们分成 3 到 12 个章节，按时间先后排列：顶层条目写 `[mm:ss] 章节标题`，时间取这一章第一条笔记的时间；子条目写这一章的要点，保留原来的时间戳。只整理记下来的内容，不要补充视频里可能讲了但笔记没写的东西。",
         _ => return Err("不认识的梳理模式".into()),
     })
@@ -138,6 +140,9 @@ fn build_request(provider: &Provider, mode: &str, instruction: &str, title: &str
     let system = format!("{RULES}\n\n{}", mode_task(mode)?);
     let mut user = format!("页面：{title}\n");
     let instruction = instruction.trim();
+    if mode == "ask" && instruction.is_empty() {
+        return Err("请先写下要问的问题".into());
+    }
     if !instruction.is_empty() {
         user.push_str(&format!("额外要求：{instruction}\n"));
     }
@@ -386,6 +391,16 @@ mod tests {
         assert_eq!(stream.text,text);
         Ok(())
     }
+    #[test]
+    fn ask_needs_a_question_and_answers_from_the_notes() -> Result<()> {
+        let p = provider("openai", "https://x.com");
+        assert!(build_request(&p, "ask", "  ", "Rust", "- 所有权").is_err());
+        let request = build_request(&p, "ask", "什么是借用？", "Rust", "- 借用不转移所有权")?;
+        assert!(request.system.contains("只用这段笔记"));
+        assert!(request.user.contains("额外要求：什么是借用？"));
+        Ok(())
+    }
+
     #[test]
     fn chapters_need_timestamps() -> Result<()> {
         assert!(has_timestamp("- [01:23] 讲所有权"));

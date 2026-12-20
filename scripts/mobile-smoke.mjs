@@ -33,9 +33,29 @@ function mockCommands() {
     },
   }
   window.__TAURI_INTERNALS__ = {
+    transformCallback: fn => fn,
+    unregisterCallback() {},
     async invoke(command, args) {
       const block = blocks.find(b => b.id === args?.id)
       switch (command) {
+        case 'ai_key_status': return { claude: !!window.aiKey }
+        case 'ai_set_key': window.aiKey = args.key; return
+        case 'ai_preview': return { title: '日志', blocks: blocks.length, chars: 20, private: false, tooLong: false }
+        case 'ai_cancel': return
+        case 'ai_organize': {
+          window.aiArgs = { ...args, onEvent: undefined }
+          const send = (index, text) => args.onEvent.id({ index, message: { type: 'delta', text } })
+          send(0, '- 要点：')
+          await new Promise(r => setTimeout(r, 200))
+          send(1, '移动笔记')
+          return { text: '- 要点：移动笔记', inputTokens: 700, outputTokens: 20, truncated: false, model: 'claude-test' }
+        }
+        case 'ai_insert_result': {
+          window.aiInsert = args
+          const created = { id: blocks.length + 1, content: args.root, parent_id: null, collapsed: false }
+          blocks.push(created)
+          return { firstId: created.id, blocks: 2 }
+        }
         case 'list_workspace_graphs': return { active_id: Number(sessionStorage.active || 1),
           graphs: [{ id: 1, name: '原图谱' }, { id: 2, name: '恢复图谱' }, { id: 3, name: '导入图谱' }] }
         case 'switch_workspace_graph': sessionStorage.active = args.id; return
@@ -256,6 +276,32 @@ try {
   await p.getByText('四', { exact: true }).waitFor()
   await tap('记得')
   await p.getByText('今日复习完成').waitFor()
+  // AI 助手：没有 Key 时引导到设置，提问模式流式出结果，插入本页并定位。
+  await tap('日记')
+  await p.getByRole('button', { name: 'AI 助手' }).tap()
+  await p.getByText('先在设置里保存 Claude 的 API Key').waitFor()
+  await tap('去设置')
+  await p.getByPlaceholder('粘贴 Key').fill('test-key')
+  await tap('保存 Key')
+  await p.getByText('Key 已保存在本机').waitFor()
+  assert.equal(await p.evaluate(() => window.aiKey), 'test-key')
+  await tap('使用这个模型')
+  await p.getByRole('radio', { name: '提问' }).tap()
+  assert.equal(await p.getByRole('button', { name: '提问', exact: true }).isDisabled(), true)
+  await p.getByLabel(/要问的问题/).fill('要点是什么？')
+  await p.getByText(/这一页的文字会发送到 api.anthropic.com/).waitFor()
+  await p.getByRole('button', { name: '提问', exact: true }).tap()
+  await p.waitForFunction(() => document.querySelector('textarea[aria-label="AI 结果"]')?.value === '- 要点：移动笔记')
+  assert.deepEqual(await p.evaluate(() => [window.aiArgs.mode, window.aiArgs.instruction, window.aiArgs.provider.id]), ['ask', '要点是什么？', 'claude'])
+  await p.getByText(/claude-test · 输入 700/).waitFor()
+  await tap('插入到本页末尾')
+  await p.locator('.entry.marked', { hasText: 'AI 回答：要点是什么？' }).waitFor()
+  assert.equal(await p.locator('.ai').count(), 0)
+  assert.equal(await p.evaluate(() => window.aiInsert.text), '- 要点：移动笔记')
+  // 系统返回键先关闭助手，不离开页面。
+  await p.getByRole('button', { name: 'AI 助手' }).tap()
+  await p.evaluate(() => dispatchEvent(new Event('mobile-back', { cancelable: true })))
+  assert.equal(await p.locator('.ai').count(), 0)
   // 学习中心：课程进度、继续学习、时间点笔记、标为学完后进入下一课。
   await tap('学习')
   await p.getByText('已完成 0 / 2 课').waitFor()

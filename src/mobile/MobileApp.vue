@@ -7,6 +7,7 @@ import MobileReview from './MobileReview.vue'
 import MobileSearch from './MobileSearch.vue'
 import MobileData from './MobileData.vue'
 import MobileStudy from './MobileStudy.vue'
+import MobileAi from './MobileAi.vue'
 import MobileImage from './MobileImage.vue'
 import MobileVideo from './MobileVideo.vue'
 import MobileBlock from './MobileBlock.vue'
@@ -31,6 +32,12 @@ const tabs = [
 ]
 const managing = ref(false)
 const study = ref<InstanceType<typeof MobileStudy>>()
+const assistant = ref<InstanceType<typeof MobileAi>>()
+const aiOpen = ref(false)
+function aiInserted(blockId: number) {
+  aiOpen.value = false
+  if (note.value) void open(note.value.page.id, blockId)
+}
 const tab = ref(0)
 const query = ref('')
 const note = ref<Note>()
@@ -463,8 +470,9 @@ function visibility() {
   void openTarget()
 }
 function back(event: Event) {
-  if (!busy.value && !selected.value && !tab.value && !trail.value.length && journal.value === localDay()) return
+  if (!aiOpen.value && !busy.value && !selected.value && !tab.value && !trail.value.length && journal.value === localDay()) return
   event.preventDefault()
+  if (aiOpen.value) return assistant.value?.back()
   if (busy.value || managing.value || recovered.value !== undefined) return
   if (confirmDelete.value) confirmDelete.value = false
   else if (picking.value) picking.value = false
@@ -547,7 +555,14 @@ onUnmounted(() => {
           <h1>{{ date.getMonth()+1 }} 月 {{ date.getDate() }} 日 <small>星期{{ '日一二三四五六'[date.getDay()] }}</small></h1>
         </template>
         <h1 v-else>{{ note.page.title }}</h1>
-        <button class="capture" @click="add()">＋ 快速记录</button>
+        <div class="page-tools">
+          <button class="capture" @click="add()">＋ 快速记录</button>
+          <button v-if="!selected" class="ai-open" :disabled="busy" aria-label="AI 助手" @click="aiOpen = true">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+              <path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM18.5 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z" />
+            </svg>AI
+          </button>
+        </div>
         <div v-for="{block:b, depth, branch} in rows" :key="b.id" :id="'row-'+b.id"
           class="entry" :class="{ marked:target===b.id, active:selected?.id===b.id }" :style="{marginLeft:Math.min(depth,6)*14+'px'}">
           <button v-if="branch" class="bullet" :aria-label="folded.has(b.id)?'展开':'收起'" @click="toggle(b.id)">{{ folded.has(b.id) ? '▸' : '▾' }}</button>
@@ -590,6 +605,8 @@ onUnmounted(() => {
       <MobileData v-else-if="tab===5" @busy="managing = $event" />
       <p v-else-if="busy">正在打开日记…</p>
     </main>
+    <MobileAi v-if="aiOpen && note" ref="assistant" :page-id="note.page.id" :title="note.page.title"
+      @close="aiOpen = false" @inserted="aiInserted" />
     <footer v-if="selected">
       <template v-if="recovered !== undefined">
         <div class="backup">发现未保存草稿<br />{{ recovered || '（空白）' }}</div>

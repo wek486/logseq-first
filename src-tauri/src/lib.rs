@@ -1,4 +1,4 @@
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "android"))]
 mod ai;
 #[cfg(desktop)]
 mod catalog;
@@ -132,6 +132,11 @@ pub fn run() {
             std::fs::create_dir_all(&assets)?;
             app.asset_protocol_scope().allow_directory(&assets, false).map_err(std::io::Error::other)?;
         }
+        #[cfg(target_os = "android")]
+        {
+            ai::keys::init(&directory);
+            app.manage(ai::AiRuns::default());
+        }
         #[cfg(desktop)]
         {
             app.manage(assets::video::VideoImports::default());
@@ -153,6 +158,13 @@ pub fn run() {
         assets::import_picked_image,
         assets::import_picked_video,
         assets::video_file,
+        ai::ai_preview,
+        ai::ai_organize,
+        ai::ai_cancel,
+        ai::ai_insert_result,
+        ai::ai_set_key,
+        ai::ai_key_status,
+        ai::ai_test_provider,
     ));
     #[cfg(target_os = "ios")]
     let builder = builder.invoke_handler(note_handler!());

@@ -42,10 +42,20 @@ pub async fn stream(
     request: &Request,
     emit: &mut (dyn FnMut(AiEvent) + Send),
 ) -> Result<Outcome> {
-    let client = Client::builder()
+    let builder = Client::builder()
         .api_key(key.unwrap_or_default())
         .base_url(provider.base_url.trim().trim_end_matches('/'))
-        .max_retries(2)
+        .max_retries(2);
+    // The SDK's own client needs native TLS, which the phone build leaves out.
+    #[cfg(target_os = "android")]
+    let builder = builder.http_client(
+        super::http::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(180))
+            .build()
+            .map_err(|error| format!("无法创建网络连接：{error}"))?,
+    );
+    let client = builder
         .build()
         .map_err(|error| format!("Claude 配置有误：{error}"))?;
     let model = provider.model.trim();

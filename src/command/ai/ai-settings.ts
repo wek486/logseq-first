@@ -1,7 +1,7 @@
 // AI 梳理的设置：模型提供方列表、私密标签、字数上限。API Key 不在这里，存在系统凭据管理器。
 
 export type ProviderKind = 'anthropic' | 'openai'
-export type AiMode = 'outline' | 'summary' | 'cards' | 'chapters'
+export type AiMode = 'outline' | 'summary' | 'cards' | 'chapters' | 'ask'
 
 export type AiProvider = {
   id: string
@@ -31,6 +31,7 @@ export const modes: { id: AiMode; label: string }[] = [
   { id: 'summary', label: '要点总结' },
   { id: 'cards', label: '知识点闪卡' },
   { id: 'chapters', label: '视频章节' },
+  { id: 'ask', label: '提问' },
 ]
 
 /** Claude 可选模型和官方价格（美元 / 百万 token）。 */

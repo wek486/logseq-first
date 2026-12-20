@@ -65,6 +65,7 @@ const blocker = computed(() => {
   if (preview.value?.private) return '内容带有 #' + settings.privateTag + ' 标签，不会发送'
   if (preview.value?.tooLong) return `内容有 ${preview.value.chars} 字，超过上限 ${settings.maxChars} 字`
   if (preview.value && !preview.value.blocks) return '没有可以梳理的内容'
+  if (mode.value === 'ask' && !instruction.value.trim()) return '写下要问的问题'
   return ''
 })
 
@@ -275,8 +276,9 @@ async function removeProvider() {
         </select>
       </label>
       <label class="field">
-        <span>额外要求（可不填）</span>
-        <textarea v-model="instruction" rows="2" :disabled="running" placeholder="例如：只保留和所有权有关的内容"></textarea>
+        <span>{{ mode === 'ask' ? '要问的问题（只根据这些笔记回答）' : '额外要求（可不填）' }}</span>
+        <textarea v-model="instruction" rows="2" :disabled="running"
+          :placeholder="mode === 'ask' ? '例如：借用和所有权有什么区别？' : '例如：只保留和所有权有关的内容'"></textarea>
       </label>
 
       <div class="actions">
