@@ -2,6 +2,16 @@
 
 Logseq First 是一个本地优先的中文大纲笔记应用，受 Logseq 启发，提供 Windows 桌面端和 Android 手机端。笔记存在你自己的设备上，不需要注册账号，断网也能用；电脑和手机在同一个局域网里就能加密同步。
 
+## 60 秒看懂 Logseq First
+
+[![点击观看 Logseq First v0.2.0 演示视频](docs/media/logseq-first-v0.2.0.png)](https://github.com/wek486/logseq-first/blob/main/docs/media/logseq-first-v0.2.0.mp4)
+
+[观看演示](https://github.com/wek486/logseq-first/blob/main/docs/media/logseq-first-v0.2.0.mp4) · [下载 MP4](https://github.com/wek486/logseq-first/raw/refs/heads/main/docs/media/logseq-first-v0.2.0.mp4) · [中文字幕](docs/media/logseq-first-v0.2.0.zh-CN.srt) · [下载 v0.2.0](https://github.com/wek486/logseq-first/releases/tag/v0.2.0)
+
+从离线记笔记到点击时间点回看课程，再到 AI 整理、照片同步和恢复旧版本，跟着一页 Rust 学习笔记看完整个流程。
+
+> 视频使用 AI 配音。摘要由本机 DeepSeek 生成。安卓画面来自模拟器与虚拟相机。同步演示在桌面副本中补充了局域网地址检测，通过 ADB 端口转发完成应用内加密传输，未验证正式版与实体手机之间的 Wi-Fi 直连。
+
 ## 为什么用它
 
 **数据在你手里**
