@@ -3,6 +3,10 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node
 import { join, resolve, parse } from 'node:path'
 
 const env = { ...process.env }
+// --release builds the signed, non-debuggable APK for publishing (signing setup: README).
+const release = process.argv.includes('--release')
+const mode = release ? 'release' : 'debug'
+const Mode = release ? 'Release' : 'Debug'
 const [arch, abi, flavor] = process.argv.includes('--emulator')
   ? ['x86_64', 'x86_64', 'X86_64']
   : ['aarch64', 'arm64-v8a', 'Arm64']
@@ -19,7 +23,7 @@ if (process.platform === 'win32' && env.LOCALAPPDATA) {
 }
 
 const build = spawnSync(process.execPath, [
-  'node_modules/@tauri-apps/cli/tauri.js', 'android', 'build', '--apk', '--debug', '--target', arch,
+  'node_modules/@tauri-apps/cli/tauri.js', 'android', 'build', '--apk', ...(release ? [] : ['--debug']), '--target', arch,
 ], { env, encoding: 'utf8', stdio: ['inherit', 'inherit', 'pipe'], maxBuffer: 32 * 1024 * 1024 })
 if (build.error) throw build.error
 if (!build.status && !build.signal) {
@@ -39,7 +43,7 @@ console.log('Windows 未启用符号链接，复制', abi, '原生库并使用 G
 const cwd = resolve('src-tauri/gen/android')
 const dest = join(cwd, 'app/src/main/jniLibs', abi)
 const target = join(dest, name)
-const source = resolve(env.CARGO_TARGET_DIR || 'src-tauri/target', arch + '-linux-android/debug', name)
+const source = resolve(env.CARGO_TARGET_DIR || 'src-tauri/target', arch + '-linux-android/' + mode, name)
 mkdirSync(dest, { recursive: true })
 if (lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(target)
 copyFileSync(source, target)
@@ -49,9 +53,9 @@ if (existsSync(strip)) {
   const stripped = spawnSync(strip, ['--strip-debug', target], { stdio: 'inherit' })
   if (stripped.status !== 0) throw Error('原生库调试信息处理失败')
 }
-const result = spawnSync('cmd.exe', ['/d', '/c', '.\\gradlew.bat', ':app:assemble' + flavor + 'Debug',
-  '-x', ':app:rustBuild' + flavor + 'Debug', '--no-configuration-cache'], { cwd, env, stdio: 'inherit' })
+const result = spawnSync('cmd.exe', ['/d', '/c', '.\\gradlew.bat', ':app:assemble' + flavor + Mode,
+  '-x', ':app:rustBuild' + flavor + Mode, '--no-configuration-cache'], { cwd, env, stdio: 'inherit' })
 if (result.error) throw result.error
 if (result.status !== 0) process.exit(result.status || 1)
 const dir = flavor.toLowerCase()
-console.log(join(cwd, 'app/build/outputs/apk', dir, 'debug', 'app-' + dir + '-debug.apk'))
+console.log(join(cwd, 'app/build/outputs/apk', dir, mode, 'app-' + dir + '-' + mode + '.apk'))

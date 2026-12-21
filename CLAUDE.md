@@ -16,7 +16,8 @@
 | --- | --- |
 | 第一阶段 | 已完成：图片与附件双向同步、手机拍照相册插入预览、附件去重校验与断线补传、可信设备长期配对与撤销、增量同步、前台自动同步与状态；追加的手机录像与视频同步也已完成。 |
 | 第二阶段 | 已完成：移动端 Markdown 编辑器、双向链接和页面引用、任务提醒、移动端视频课程学习中心、视频学习进度跨端同步、移动端 AI 助手、Android 桌面小组件（待办列表加快速记录）。 |
-| 第三阶段 | 待评估：云端同步、用户账户体系、多设备数据管理、云端备份与恢复、Web 端及 iOS 端。 |
+| 发布 | v0.2.0（2026-12-20）：安卓首个正式签名版 + 桌面 MSI，GitHub Release。 |
+| 第三阶段 | 待评估（方案文档已给用户，推荐自带 WebDAV/S3 加端到端加密，等用户确认存储和加密选择）：云端同步、用户账户体系、多设备数据管理、云端备份与恢复、Web 端及 iOS 端。 |
 
 已知限制：
 - 同步：以页面为最小冲突单位；电脑视频要在手机逐个点「下载到本机」，下载前不检查剩余空间；手机 HEVC 视频在未装扩展的 Windows 上可能无法播放；手机本机备份会再复制一份视频并每次重新校验；电脑监听期间同一时间只处理一个会话，未认证连接最多占用 5 秒；Android 私钥未进 Keystore；不支持后台同步。
@@ -75,10 +76,11 @@ npm run android:apk -- --emulator
 git diff --check
 ```
 
+- 正式版：`npm run android:apk -- --release`（加 `--emulator` 出 x86_64），签名读 `%USERPROFILE%\.logseq-first-signing\keystore.properties`（或 `LF_ANDROID_SIGNING`），仓库外，不要打印或提交其中的口令；以后每个版本必须用同一密钥。调试版 debuggable，不能发布。桌面发布包用 `npm run tauri -- build --bundles msi`，产物在 src-tauri/target/release/bundle/msi/。发版要同时改 package.json、package-lock.json、tauri.conf.json、Cargo.toml/Cargo.lock 的版本号，tauri.properties 由 CLI 生成。
 - scripts/android-apk.mjs 提供工具链路径回退和无符号链接权限时的打包（本机禁止从当前目录查找可执行文件，用 `.\gradlew.bat`）。产物：release EXE 在 src-tauri/target/release/，ARM64 APK 在 src-tauri/gen/android/app/build/outputs/apk/arm64/debug/，模拟器用 x86_64 目录。
 - 用户 git 配置和环境变量里的代理指向未运行的 127.0.0.1，cargo 下载新依赖会失败：在 Git Bash 用 `env -u HTTPS_PROXY -u HTTP_PROXY CARGO_HTTP_PROXY= cargo fetch --manifest-path src-tauri/Cargo.toml`，推送同理去掉代理；不要改用户的 git 配置。
 - scripts/mobile-smoke.mjs 用 Playwright 加模拟 IPC 和模拟原生桥测手机界面，不是真实设备。
-- 最近结果（2026-12-20）：Rust 104 项通过、2 项默认跳过；前端单元 38 项；mobile-smoke 通过（含学习页、AI 助手、小组件快照和快速记录）。模拟器（Android 15 x86_64 AVD lf_smoke）实测过：拍照、录像、相册选视频、配对与可信回连、撤销、图片视频双向传输且 SHA-256 一致、视频按需下载；Markdown 渲染、格式按钮、`[[` 补全、链接跳转返回、页尾引用、外部链接；任务提醒的授权、后台按时通知、点通知冷热启动跳转、重装和重启后仍按时通知；学习中心（真实同步：电脑课程、学完标记、每日目标到手机，手机学完和时间点笔记回电脑；B 站嵌入显示；本地视频播放保存进度和时长）；AI 助手（adb reverse 到本机 OpenAI 兼容模拟服务：测试连接、流式提问、停止、插入并定位、返回键；用假 Key 经真实 HTTPS 访问 DeepSeek 和 Anthropic 均得到 401，证明手机 TLS 可用）；桌面小组件（从启动器添加到桌面、私密打码、今天/明天/已超时标签、点任务冷热启动定位、记一笔、勾选后刷新、覆盖安装后保留）。
+- 最近结果（2026-12-20）：Rust 104 项通过、2 项默认跳过；前端单元 38 项；mobile-smoke 通过（含学习页、AI 助手、小组件快照和快速记录）。模拟器（Android 15 x86_64 AVD lf_smoke）实测过：拍照、录像、相册选视频、配对与可信回连、撤销、图片视频双向传输且 SHA-256 一致、视频按需下载；Markdown 渲染、格式按钮、`[[` 补全、链接跳转返回、页尾引用、外部链接；任务提醒的授权、后台按时通知、点通知冷热启动跳转、重装和重启后仍按时通知；学习中心（真实同步：电脑课程、学完标记、每日目标到手机，手机学完和时间点笔记回电脑；B 站嵌入显示；本地视频播放保存进度和时长）；AI 助手（adb reverse 到本机 OpenAI 兼容模拟服务：测试连接、流式提问、停止、插入并定位、返回键；用假 Key 经真实 HTTPS 访问 DeepSeek 和 Anthropic 均得到 401，证明手机 TLS 可用）；桌面小组件（从启动器添加到桌面、私密打码、今天/明天/已超时标签、点任务冷热启动定位、记一笔、勾选后刷新、覆盖安装后保留）。v0.2.0 正式版：ARM64 APK 14.6 MB（R8 开启），apksigner 校验通过、versionCode 2000、不可调试；x86_64 正式版装到模拟器后实测启动、记一笔、任务页、小组件添加与点任务跳转、AI 页、数据管理和局域网同步页均正常，logcat 无崩溃；未在正式版上重跑跨端同步。MSI 由 `tauri build --bundles msi` 产出。
 
 ### 模拟器操作
 

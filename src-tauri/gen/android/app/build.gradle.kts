@@ -14,8 +14,29 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Release signing stays outside the repository: a properties file with storeFile, storePassword,
+// keyAlias and keyPassword, found through LF_ANDROID_SIGNING or ~/.logseq-first-signing/.
+val signingProperties = Properties().apply {
+    val propFile = File(System.getenv("LF_ANDROID_SIGNING")
+        ?: (System.getProperty("user.home") + "/.logseq-first-signing/keystore.properties"))
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+        setProperty("storeFile", propFile.parentFile.resolve(getProperty("storeFile")).path)
+    }
+}
+
 android {
     compileSdk = 36
+    signingConfigs {
+        if (signingProperties.containsKey("storeFile")) {
+            create("release") {
+                storeFile = file(signingProperties.getProperty("storeFile"))
+                storePassword = signingProperties.getProperty("storePassword")
+                keyAlias = signingProperties.getProperty("keyAlias")
+                keyPassword = signingProperties.getProperty("keyPassword")
+            }
+        }
+    }
     namespace = "com.lenovo.logseqfirst"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
@@ -39,6 +60,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = signingConfigs.findByName("release")
             optimization {
                enable = true
             }
